@@ -93,6 +93,10 @@ describe("ipfsPath", () => {
     expect(ipfsPath(`/ipfs/${cid}`)).toBe(cid);
     expect(ipfsPath(`ipfs://${cid}/a/b.pdf`)).toBe(`${cid}/a/b.pdf`);
     expect(ipfsPath(`https://cdn.kleros.link/ipfs/${cid}/x%20y.pdf`)).toBe(`${cid}/x%20y.pdf`);
+    expect(ipfsPath(`/ipfs/${cid}/Juror Guide.pdf`)).toBe(`${cid}/Juror Guide.pdf`);
+    // Dot segments would leave the CID and fetch mutable content from the gateway.
+    expect(ipfsPath(`/ipfs/${cid}/../../ipns/evil`)).toBe(null);
+    expect(ipfsPath(`/ipfs/${cid}/%2e%2e/%2E./ipns/evil`)).toBe(null);
     expect(ipfsPath("https://example.com/a.pdf")).toBe(null);
     expect(ipfsPath(null)).toBe(null);
   });
