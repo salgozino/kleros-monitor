@@ -8,8 +8,8 @@ without any LLM involvement in the critical voting path.
 ## Networks
 
 `NETWORKS` lists the networks to serve (default `arbitrum`). With
-`NETWORKS=arbitrum,gnosis`, every command below serves both: it runs one process
-per network at the same time, so a slow or failing network does not affect the
+`NETWORKS=arbitrum,gnosis`, the monitor, the vote executor and the appeal review
+serve both: they run one process per network at the same time, so a slow or failing network does not affect the
 other. The same juror key is used on both.
 
 | | `arbitrum` | `gnosis` |
@@ -20,7 +20,8 @@ other. The same juror key is used on both.
 | Justification | in the on-chain vote | signed and posted to Kleros's justification service before the reveal |
 | Files | `dossiers/<D>-r<R>/`, `state-<addr>.json` | same names with a `gnosis-` prefix |
 
-To run a script by hand for one network, set `KLEROS_NETWORK`, for example
+Commands about one dispute (`dossier`, `skill generate`) serve a single network,
+the first one in `NETWORKS`. Choose it with `KLEROS_NETWORK`, for example
 `KLEROS_NETWORK=gnosis node dossier-builder.mjs 1117 0`.
 
 On Gnosis the choice is voted only when the ballot is a plain single-select list;

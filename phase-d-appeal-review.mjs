@@ -51,16 +51,16 @@ import { WORKDIR, NETWORK, NETWORKS } from "./config.mjs";
 import { PERIOD_NAMES, COURT_LABELS } from "./constants.mjs";
 import { loadState } from "./helpers/state.mjs";
 import { getDisputeHeader } from "./helpers/dispute.mjs";
-import * as ruling from "./helpers/ruling.mjs";
+import * as v2Ruling from "./helpers/ruling.mjs";
 import * as funding from "./helpers/funding.mjs";
-import * as votes from "./helpers/votes.mjs";
+import * as v2Votes from "./helpers/votes.mjs";
 import * as v1 from "./helpers/v1-appeal.mjs";
 import { deriveJuror } from "./address.mjs";
 import { dossierDir as dossierPath } from "./helpers/dossier-status.mjs";
 import { fanOut } from "./lib/networks.mjs";
 
 const { getCurrentRuling, getFundedChoices, getAllVotesWithJustifications } = NETWORK === "arbitrum"
-  ? { ...ruling, ...funding, ...votes }
+  ? { ...v2Ruling, ...funding, ...v2Votes }
   : v1;
 const { opposingFunding } = funding;
 

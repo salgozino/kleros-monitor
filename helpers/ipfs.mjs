@@ -6,9 +6,11 @@ import { IPFS_GATEWAYS } from "../config.mjs";
 
 /** CID plus the path inside it, from any IPFS URI or gateway URL; null when there is none. */
 export function ipfsPath(uri) {
-  const m = String(uri || "").match(/(?:^|\/)((?:Qm[1-9A-HJ-NP-Za-km-z]{44}|baf[a-z0-9]{20,})(?:\/[^?#]+)?)/);
-  // Dot segments would escape the CID when the gateway URL is resolved.
-  return m && !/\/(\.|%2e){1,2}(\/|$)/i.test(m[1]) ? m[1].trim() : null;
+  const m = String(uri || "").match(/(?:^|\/)((Qm[1-9A-HJ-NP-Za-km-z]{44}|baf[a-z0-9]{20,})(?:\/[^?#]+)?)/);
+  if (!m) return null;
+  // Resolve it exactly as fetch will: dot segments must not leave the CID.
+  const { pathname } = new URL(`http://gateway/ipfs/${m[1]}`);
+  return pathname === `/ipfs/${m[2]}` || pathname.startsWith(`/ipfs/${m[2]}/`) ? m[1].trim() : null;
 }
 
 export async function fetchIpfs(cid, destPath) {

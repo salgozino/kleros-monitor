@@ -255,7 +255,7 @@ export async function main(argv = process.argv.slice(2)) {
   // KlerosLiquid removes every stake of a juror that misses a vote or can no
   // longer cover it, and nothing else would tell us that we stopped being drawn.
   let stakeLost = false;
-  if (NETWORK !== "arbitrum") {
+  if (NETWORK !== "arbitrum" && !gateMode) {
     try {
       const staked = await isStaked(juror);
       stakeLost = Boolean(state.staked) && !staked;
@@ -268,7 +268,7 @@ export async function main(argv = process.argv.slice(2)) {
   state.lastBlock = head;
   saveState(state);
 
-  if (stakeLost && !gateMode) console.log(`⚠️ ${COURT_LABEL}: NOS QUEDAMOS SIN STAKE en todas las cortes. No nos van a sortear hasta volver a stakear.`);
+  if (stakeLost) console.log(`⚠️ ${COURT_LABEL}: NOS QUEDAMOS SIN STAKE en todas las cortes. No nos van a sortear hasta volver a stakear.`);
 
   if (fresh.length === 0) {
     // Silent success: nothing new. (Watchdog convention.)

@@ -97,6 +97,9 @@ describe("ipfsPath", () => {
     // Dot segments would leave the CID and fetch mutable content from the gateway.
     expect(ipfsPath(`/ipfs/${cid}/../../ipns/evil`)).toBe(null);
     expect(ipfsPath(`/ipfs/${cid}/%2e%2e/%2E./ipns/evil`)).toBe(null);
+    expect(ipfsPath(`/ipfs/${cid}/..\\..\\..\\ipns\\evil`)).toBe(null);
+    expect(ipfsPath(`/ipfs/${cid}/.\t./.\t./ipns/evil`)).toBe(null);
+    expect(ipfsPath(`/ipfs/${cid}/.. `)).toBe(null);
     expect(ipfsPath("https://example.com/a.pdf")).toBe(null);
     expect(ipfsPath(null)).toBe(null);
   });

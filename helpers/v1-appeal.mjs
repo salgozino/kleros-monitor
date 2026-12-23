@@ -56,17 +56,22 @@ export async function getFundedChoices(disputeID) {
 export async function getAllVotesWithJustifications(disputeID, roundID) {
   const [votesLengths] = await read("getDispute", [BigInt(disputeID)]);
   const seats = await Promise.all(Array.from({ length: Number(votesLengths[roundID]) }, (_, id) => read("getVote", [BigInt(disputeID), BigInt(roundID), BigInt(id)])));
-  const res = await fetch(`${JUSTIFICATIONS_URL}?chainId=100&disputeId=${disputeID}&round=${roundID}`, { signal: AbortSignal.timeout(20_000) });
-  if (!res.ok) throw new Error(`justification service answered ${res.status}`);
-  // Each text is stored under the last vote ID of the seats it covers.
-  const texts = new Map((await res.json()).payload.justifications.map((j) => [seats[j.voteID]?.[0], j.justification]));
+  let texts = new Map(), missing = "(sin justificación publicada)";
+  try {
+    const res = await fetch(`${JUSTIFICATIONS_URL}?chainId=100&disputeId=${disputeID}&round=${roundID}`, { signal: AbortSignal.timeout(20_000) });
+    if (!res.ok) throw new Error(`justification service answered ${res.status}`);
+    // Each text is stored under the last vote ID of the seats it covers.
+    texts = new Map((await res.json()).payload.justifications.map((j) => [seats[j.voteID]?.[0], String(j.justification)]));
+  } catch (e) {
+    missing = `(no disponible: ${e.message})`; // the votes are still worth showing
+  }
 
   const tally = {}, byJuror = new Map();
   seats.forEach(([account, , choice, voted], id) => {
     if (!voted) return;
     tally[choice] = (tally[choice] || 0) + 1;
     const key = `${account}/${choice}`;
-    if (!byJuror.has(key)) byJuror.set(key, { juror: account.toLowerCase(), choice: Number(choice), voteIds: [], justification: texts.get(account) ?? "" });
+    if (!byJuror.has(key)) byJuror.set(key, { juror: account.toLowerCase(), choice: Number(choice), voteIds: [], justification: texts.get(account) ?? missing });
     byJuror.get(key).voteIds.push(id);
   });
   return { tally, votes: [...byJuror.values()] };
