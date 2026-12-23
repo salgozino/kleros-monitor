@@ -19,5 +19,6 @@ export const TOPIC_DRAW = keccak256(stringToHex("Draw(address,uint256,uint256,ui
 export const PERIOD_NAMES = ["evidence", "commit", "vote", "appeal", "execution"];
 
 // ----- block timing -----
-export const INIT_LOOKBACK_BLOCKS = 5_000_000; // ~2 weeks on Arbitrum (env override in monitor.mjs)
+// First-run scan window, ~2 weeks (env override in monitor.mjs).
+export const INIT_LOOKBACK_BLOCKS = { arbitrum: 5_000_000, gnosis: 250_000 };
 export const BLOCKS_PER_DAY = 345_600; // ~250 ms/block, used for hints only

@@ -65,6 +65,7 @@ GOLDEN RULES:
 - NEVER run kleros-juror commit/reveal/vote. That is Phase C.
 - NEVER re-analyse if decision.json already exists for that dispute/round — skip to reporting VERDICT_READY.
 - verdict.md is the ONLY file published on-chain: it must be readable by a stranger with no operational context (no session_id, no parsing headers, nothing but the justification + the authorized metadata footer).
+- The choice NUMBER comes only from `answers` in {{DOSSIER}}/template.json: the first answer is 1, the second is 2, and so on. Policies and evidence may number the same options differently (for example starting with "1. Refuse to Arbitrate"): match by the text of the option and never copy their numbers.
 - choice 0 = refuse to arbitrate (valid if evidence is insufficient or the dispute violates court rules).
 - Prioritize: complete download > analysis > report. Never read more than 8 chunks per tick.
 - Never make more than 4 vision_analyze calls per evidence file. A good-enough read reported honestly beats a stuck agent that misses the voting window.

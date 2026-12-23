@@ -23,9 +23,13 @@ const REQUIRED = ["WORKDIR", "COURT_ID", "KLEROS_JUROR_HOME"];
 
 // Networks this monitor can serve. One process serves one network, chosen by
 // KLEROS_NETWORK; NETWORKS lists the enabled ones (see lib/networks.mjs).
-const NETWORK_RPC = {
-  arbitrum: { key: "RPC_URLS" },
-  gnosis: { key: "GNOSIS_RPC_URLS" },
+const NETWORK_SETTINGS = {
+  arbitrum: { rpcKey: "RPC_URLS" },
+  gnosis: {
+    rpcKey: "GNOSIS_RPC_URLS",
+    core: "0x9C1dA9A04925bDfDedf0f6421bC7EEa8305F9002", // KlerosLiquid (Kleros v1)
+    evidenceChain: "gnosis",
+  },
 };
 const DEFAULT_NETWORK = "arbitrum";
 
@@ -115,8 +119,8 @@ export function loadConfig(env) {
   const NETWORKS = (env.NETWORKS?.trim() || DEFAULT_NETWORK).split(/[\s,]+/).filter(Boolean);
   const NETWORK = env.KLEROS_NETWORK?.trim() || DEFAULT_NETWORK;
   for (const name of [...NETWORKS, NETWORK]) {
-    if (!Object.hasOwn(NETWORK_RPC, name)) {
-      throw new Error(`Unknown network: ${name} (supported: ${Object.keys(NETWORK_RPC).join(", ")})`);
+    if (!Object.hasOwn(NETWORK_SETTINGS, name)) {
+      throw new Error(`Unknown network: ${name} (supported: ${Object.keys(NETWORK_SETTINGS).join(", ")})`);
     }
   }
 
@@ -131,18 +135,19 @@ export function loadConfig(env) {
     KLEROS_JUROR_HOME: env.KLEROS_JUROR_HOME,
 
     // Array fields — support JSON override via env.
-    RPC_URLS: parseArray(NETWORK_RPC[NETWORK].key),
+    RPC_URLS: parseArray(NETWORK_SETTINGS[NETWORK].rpcKey),
     IPFS_GATEWAYS: parseArray("IPFS_GATEWAYS"),
 
     // Address fields — fall back to Arbitrum One defaults.
-    CORE: env.CORE || DEFAULTS.CORE,
+    // CORE and EVIDENCE_CHAIN overrides in the environment are for Arbitrum.
+    CORE: NETWORK_SETTINGS[NETWORK].core || env.CORE || DEFAULTS.CORE,
     PNK: env.PNK || DEFAULTS.PNK,
     SORT: env.SORT || DEFAULTS.SORT,
     DISPUTERESOLVER: env.DISPUTERESOLVER || DEFAULTS.DISPUTERESOLVER,
     DRT: env.DRT || DEFAULTS.DRT,
 
     // Chain/network fields.
-    EVIDENCE_CHAIN: env.EVIDENCE_CHAIN || DEFAULTS.EVIDENCE_CHAIN,
+    EVIDENCE_CHAIN: NETWORK_SETTINGS[NETWORK].evidenceChain || env.EVIDENCE_CHAIN || DEFAULTS.EVIDENCE_CHAIN,
 
     // Harness selector — which LLM harness to use for skill generation.
     // Optional; defaults to "hermes". No validation here: unknown names
