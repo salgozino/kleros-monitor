@@ -40,6 +40,7 @@ async function tick() {
   await main([]);
 }
 
+const logLines = () => readFileSync(join(workdir, "logs", "phase-c.log"), "utf8").trimEnd().split("\n");
 const closedFile = () => join(workdir, "closed-12345678.json");
 
 beforeEach(() => {
@@ -49,6 +50,7 @@ beforeEach(() => {
   vi.stubEnv("WORKDIR", workdir);
   vi.stubEnv("PHASE_C_BROADCAST", "0");
   vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
 afterEach(() => {
@@ -73,8 +75,13 @@ describe("phase-c-executor — finished disputes", () => {
     addDraw(5, "appeal");
     addDraw(6, "execution");
     periods[6] = { fail: true };
-    await tick();
-    await tick();
+    const before = process.exitCode;
+    try {
+      await tick();
+      await tick();
+    } finally {
+      process.exitCode = before;
+    }
     expect(calls).toEqual(["status 5", "status 6"]);
   });
 
@@ -103,9 +110,34 @@ describe("phase-c-executor — finished disputes", () => {
       await tick();
       expect(calls).toEqual(["status 5", "reveal 5", "status 6", "reveal 6"]);
       expect(process.exitCode).toBe(1);
+      // Hermes puts stderr in the failure notification.
+      expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/5\/0.*simulation reverted/));
     } finally {
       process.exitCode = before;
     }
+  });
+
+  it("reports a failed status read: the operator must know the vote is not being tracked", async () => {
+    addDraw(5, "vote");
+    periods[5] = { fail: true };
+    const before = process.exitCode;
+    try {
+      await tick();
+      expect(process.exitCode).toBe(1);
+      expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/5\/0.*rpc down/));
+    } finally {
+      process.exitCode = before;
+    }
+  });
+
+  it("logs one summary line per tick, even when every draw is closed", async () => {
+    addDraw(5, "execution");
+    await tick();
+    expect(logLines().at(-1)).toMatch(/tick: 1 draws, 0 already closed, 0 failed, \d+\.\ds$/);
+    await tick();
+    expect(logLines().at(-1)).toMatch(/tick: 1 draws, 1 already closed, 0 failed, \d+\.\ds$/);
+    expect(console.log).not.toHaveBeenCalled();
+    expect(console.error).not.toHaveBeenCalled();
   });
 
   it("writes no closed file while nothing has finished", async () => {

@@ -23,7 +23,11 @@
 //         rather than let an out-of-range choice through.
 //       * period === commit(1) && not yet committed -> commit --broadcast
 //       * period === vote(2)   && committed && not yet revealed -> reveal --broadcast
+//       * period === execution(4) -> record it in closed-<addr>.json and never
+//         query it again
 //       * else -> nothing this tick
+//   - A failing draw never stops the others: the error goes to the log and to
+//     stderr, and the tick exits 1 so the scheduler can notify it.
 //   - Anti-duplicate: always run `status` first; never re-commit/re-reveal.
 //     The CLI itself refuses (ALREADY_COMMITTED / WRONG_PERIOD), but we
 //     pre-check to avoid even attempting.
@@ -162,7 +166,7 @@ function processDraw(key, onchainVotes, closed) {
     return;
   }
   const status = klerosStatus(dispute, round, votes);
-  if (status.parseError) { log(`draw ${key}: status error ${status.parseError}`); return; }
+  if (status.parseError) throw new Error(`status error ${status.parseError}`);
   const period = status.period;
   if (period === "execution") {
     closed.add(key);
@@ -224,17 +228,25 @@ export function main(argv = process.argv.slice(2)) {
     // Silent: nothing to do, don't notify (watchdog pattern).
     return;
   }
+  const startedAt = Date.now();
   const closed = loadClosed();
-  for (const key of Object.keys(st.seen)) {
-    if (closed.has(key)) continue;
+  const keys = Object.keys(st.seen);
+  const open = keys.filter((key) => !closed.has(key));
+  let failed = 0;
+  for (const key of open) {
     try {
       processDraw(key, st.seen[key], closed);
     } catch (e) {
       // One failing draw must not cost us the votes of the others.
-      log(`draw ${key}: ERROR ${e.message || e}`);
+      // stderr plus the exit code is what the scheduler reports to the operator.
+      const line = `draw ${key}: ERROR ${e.message || e}`;
+      log(line);
+      console.error(line);
+      failed++;
       process.exitCode = 1;
     }
   }
+  log(`tick: ${keys.length} draws, ${keys.length - open.length} already closed, ${failed} failed, ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
 }
 
 // Standalone execution guard — runs when invoked directly via `node phase-c-executor.mjs`.
