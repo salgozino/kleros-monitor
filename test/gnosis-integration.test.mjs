@@ -1,0 +1,157 @@
+// Runs the real entry scripts as child processes against a local fake RPC,
+// IPFS gateway and `kleros` CLI. No network access.
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { encodeAbiParameters, parseAbiParameters, toFunctionSelector } from "viem";
+
+const ROOT = join(import.meta.dirname, "..");
+const LIQUID = "0x9c1da9a04925bdfdedf0f6421bc7eea8305f9002";
+const US = `0x${process.pid.toString(16).padStart(8, "0")}${"ab".repeat(16)}`; // unique lock file
+const OTHER = `0x${"11".repeat(20)}`;
+const META = `Qm${"a".repeat(44)}`, POLICY = `Qm${"b".repeat(44)}`, COURT = `Qm${"c".repeat(44)}`;
+const word = (n) => BigInt(n).toString(16).padStart(64, "0");
+const selector = (sig) => toFunctionSelector(`function ${sig}`);
+const lock = `/tmp/kleros-draw-monitor-gnosis-${US.slice(2, 10)}.lock`;
+
+let tmp, server, url, hang, files, rpcTargets;
+
+function rpcResult(method, params) {
+  if (method === "eth_blockNumber") return "0x3e8";
+  if (method === "eth_getLogs") {
+    return [{
+      topics: ["0x", "0x" + US.slice(2).padStart(64, "0"), "0x" + word(5)],
+      data: "0x" + word(0) + word(2), transactionHash: "0xdraw", blockNumber: "0x3e7",
+    }];
+  }
+  const data = params[0].data;
+  switch (data.slice(0, 10)) {
+    case selector("disputes(uint256)"):
+      return encodeAbiParameters(parseAbiParameters("uint96, address, uint256, uint8, uint256, uint256, uint256, bool"), [21n, OTHER, 2n, 0, 1n, 3n, 0n, false]);
+    case selector("getDispute(uint256)"):
+      return encodeAbiParameters(parseAbiParameters("uint256[], uint256[], uint256[], uint256[], uint256[], uint256[]"), [[3n], [], [], [], [], []]);
+    case selector("getVote(uint256,uint256,uint256)"): {
+      const id = Number(BigInt("0x" + data.slice(-64)));
+      return encodeAbiParameters(parseAbiParameters("address, bytes32, uint256, bool"), [id === 1 ? OTHER : US, `0x${word(0)}`, 0n, false]);
+    }
+    default: throw new Error(`unexpected call ${data.slice(0, 10)}`);
+  }
+}
+
+beforeEach(async () => {
+  tmp = mkdtempSync(join(tmpdir(), "gnosis-int-"));
+  hang = false;
+  rpcTargets = new Set();
+  files = {
+    [META]: JSON.stringify({ question: "Who?", fileURI: `/ipfs/${POLICY}/rules.txt`, rulingOptions: { type: "single-select", titles: ["Buyer", "Seller"] } }),
+    [`${POLICY}/rules.txt`]: "primary document text",
+    [COURT]: "court policy text",
+  };
+  server = createServer((req, res) => {
+    if (req.method === "GET") {
+      const body = files[req.url.replace("/ipfs/", "")];
+      res.statusCode = body ? 200 : 404;
+      return res.end(body);
+    }
+    if (hang) return; // never answers
+    let body = "";
+    req.on("data", (d) => { body += d; }).on("end", () => {
+      const { method, params } = JSON.parse(body);
+      const target = params?.[0]?.to ?? params?.[0]?.address;
+      if (target) rpcTargets.add(target.toLowerCase());
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: rpcResult(method, params) }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  url = `http://127.0.0.1:${server.address().port}`;
+
+  mkdirSync(join(tmp, "bin"));
+  writeFileSync(join(tmp, "bin", "kleros"), `#!/usr/bin/env node
+const a = process.argv.slice(2);
+if (a[a.indexOf("--chain") + 1] !== "gnosis") process.exit(9);
+const key = a.slice(0, 2).join(" ");
+const out = { "dispute policy": { metaEvidenceUri: "/ipfs/${META}" }, "court get": { policy: a[2] === "21" ? "${COURT}" : null }, "evidence list": { items: [], hasMore: false }, "dispute get": { items: [] } };
+console.log(JSON.stringify(out[key]));
+`, { mode: 0o755 });
+});
+
+afterEach(() => {
+  server.closeAllConnections();
+  server.close();
+  rmSync(tmp, { recursive: true, force: true });
+  rmSync(lock, { force: true });
+});
+
+function start(script, args = [], env = {}) {
+  const child = spawn(process.execPath, [join(ROOT, script), ...args], {
+    env: {
+      PATH: join(tmp, "bin") + delimiter + process.env.PATH, HOME: tmp,
+      WORKDIR: tmp, COURT_ID: "34", KLEROS_JUROR_HOME: tmp, KLEROS_JUROR_ADDRESS: US,
+      NETWORKS: "gnosis", GNOSIS_RPC_URLS: JSON.stringify([url]), RPC_URLS: '["http://127.0.0.1:1"]',
+      IPFS_GATEWAYS: JSON.stringify([`${url}/ipfs/`]), ...env,
+    },
+  });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", (d) => { stdout += d; });
+  child.stderr.on("data", (d) => { stderr += d; });
+  const done = new Promise((r) => child.on("close", (code) => r({ code, stdout, stderr })));
+  return { child, done };
+}
+
+describe("Gnosis entry scripts", () => {
+  it("NETWORKS=gnosis scans KlerosLiquid, keeps our seats and alerts without V2 instructions", async () => {
+    const r = await start("monitor.mjs").done;
+    expect(r).toMatchObject({ code: 0, stderr: "" });
+    expect([...rpcTargets]).toEqual([LIQUID]);
+    expect(JSON.parse(readFileSync(join(tmp, `state-gnosis-${US.slice(2, 10)}.json`), "utf8"))).toEqual({ lastBlock: 1000, seen: { "5/0": [0, 2] } });
+    expect(r.stdout).toContain("KLEROS COURT V1 · GNOSIS");
+    expect(r.stdout).toContain("https://gnosisscan.io/tx/0xdraw");
+    expect(r.stdout).not.toContain("kleros-juror");
+  });
+
+  it("NETWORKS=gnosis never lets the vote executor act on Arbitrum", async () => {
+    const r = await start("phase-c-executor.mjs").done;
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("voting is not supported on gnosis yet");
+  });
+
+  it("a stopped monitor releases its lock, so the next tick is not skipped", async () => {
+    hang = true;
+    const { child, done } = start("monitor.mjs", ["--dispatch"]);
+    await expect.poll(() => existsSync(lock), { timeout: 10_000 }).toBe(true);
+    child.kill("SIGTERM");
+    await done;
+    expect(existsSync(lock)).toBe(false);
+  }, 15_000);
+
+  it("builds the V1 dossier with criteria, primary document and the policy of the dispute's court", async () => {
+    const r = await start("dossier-builder.mjs", ["5", "0"]).done;
+    expect(r).toMatchObject({ code: 0, stderr: "" });
+    const dir = join(tmp, "dossiers", "gnosis-5-r0");
+    const template = JSON.parse(readFileSync(join(dir, "template.json"), "utf8"));
+    expect(template.answers.map((a) => a.title)).toEqual(["Buyer", "Seller"]);
+    const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
+    expect(manifest.warnings).toEqual([]);
+    const chunks = Array.from({ length: manifest.chunkCount }, (_, i) => readFileSync(join(dir, "chunks", `chunk-00${i}.txt`), "utf8")).join("");
+    expect(chunks).toContain("primary document text");
+    expect(chunks).toContain("court policy text");
+  });
+
+  it("leaves no manifest when the MetaEvidence is unavailable, so the next tick retries", async () => {
+    delete files[META];
+    const r = await start("dossier-builder.mjs", ["5", "0"]).done;
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("could not fetch MetaEvidence");
+    expect(existsSync(join(tmp, "dossiers", "gnosis-5-r0", "manifest.json"))).toBe(false);
+  });
+
+  it("with both networks enabled, a dead Arbitrum RPC does not hide the Gnosis draw", async () => {
+    const r = await start("monitor.mjs", [], { NETWORKS: "arbitrum,gnosis" }).done;
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/\[arbitrum\] .*ERROR/);
+    expect(r.stdout).toContain("KLEROS COURT V1 · GNOSIS");
+  }, 30_000);
+});

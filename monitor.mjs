@@ -348,6 +348,9 @@ export async function runDispatchTick({ draws, cfg = loadConfig(process.env), de
 if (import.meta.url === new URL(process.argv[1], "file://").href
     && !(await fanOut(fileURLToPath(import.meta.url), process.argv.slice(2), NETWORKS))) {
   acquireLock();
+  // lib/networks.mjs stops a run that takes too long. Without this the lock
+  // would stay and the next ticks would exit silently until it expires.
+  process.once("SIGTERM", () => { releaseLock(); process.exit(143); });
   const standaloneArgv = process.argv.slice(2);
   const standaloneGate = standaloneArgv.includes("--gate");
   const standaloneDispatch = standaloneArgv.includes("--dispatch");

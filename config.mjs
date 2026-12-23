@@ -22,7 +22,8 @@ dotenv.config({ path: join(__dirname, ".env") });
 const REQUIRED = ["WORKDIR", "COURT_ID", "KLEROS_JUROR_HOME"];
 
 // Networks this monitor can serve. One process serves one network, chosen by
-// KLEROS_NETWORK; NETWORKS lists the enabled ones (see lib/networks.mjs).
+// KLEROS_NETWORK or, without it, the first one in NETWORKS, which lists the
+// enabled ones (see lib/networks.mjs).
 const NETWORK_SETTINGS = {
   arbitrum: { rpcKey: "RPC_URLS" },
   gnosis: {
@@ -117,7 +118,7 @@ export function loadConfig(env) {
   }
 
   const NETWORKS = (env.NETWORKS?.trim() || DEFAULT_NETWORK).split(/[\s,]+/).filter(Boolean);
-  const NETWORK = env.KLEROS_NETWORK?.trim() || DEFAULT_NETWORK;
+  const NETWORK = env.KLEROS_NETWORK?.trim() || NETWORKS[0];
   for (const name of [...NETWORKS, NETWORK]) {
     if (!Object.hasOwn(NETWORK_SETTINGS, name)) {
       throw new Error(`Unknown network: ${name} (supported: ${Object.keys(NETWORK_SETTINGS).join(", ")})`);
