@@ -175,6 +175,14 @@ export async function main(argv = process.argv.slice(2)) {
   } catch (e) {
     manifest.warnings.push(`kleros evidence list failed: ${String(e.message || e).slice(0, 160)}`);
   }
+  // Nothing to judge yet: chunkCount 0 keeps the dossier pending, so an agent is
+  // launched again later. Once commit starts we go on with whatever there is.
+  if (!evItems.length && (await getDisputeHeader(disputeID)).period === 0) {
+    manifest.chunkCount = 0;
+    writeFileSync(`${dir}/manifest.json`, JSON.stringify(manifest, null, 2));
+    console.log(JSON.stringify({ ok: true, dir, chunks: 0, awaitingEvidence: true, warnings: manifest.warnings }, null, 2));
+    return;
+  }
   let idx = 0;
   for (const it of evItems) {
     // The actual attachment/file (PDF, image, etc.) lives in fileUri/attachedUri.

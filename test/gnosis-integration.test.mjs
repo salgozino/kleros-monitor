@@ -17,7 +17,7 @@ const word = (n) => BigInt(n).toString(16).padStart(64, "0");
 const selector = (sig) => toFunctionSelector(`function ${sig}`);
 const lock = `/tmp/kleros-draw-monitor-gnosis-${US.slice(2, 10)}.lock`;
 
-let tmp, server, url, hang, files, rpcTargets;
+let tmp, server, url, hang, files, rpcTargets, period;
 
 function rpcResult(method, params) {
   if (method === "eth_blockNumber") return "0x3e8";
@@ -30,7 +30,7 @@ function rpcResult(method, params) {
   const data = params[0].data;
   switch (data.slice(0, 10)) {
     case selector("disputes(uint256)"):
-      return encodeAbiParameters(parseAbiParameters("uint96, address, uint256, uint8, uint256, uint256, uint256, bool"), [21n, OTHER, 2n, 0, 1n, 3n, 0n, false]);
+      return encodeAbiParameters(parseAbiParameters("uint96, address, uint256, uint8, uint256, uint256, uint256, bool"), [21n, OTHER, 2n, period, 1n, 3n, 0n, false]);
     case selector("getDispute(uint256)"):
       return encodeAbiParameters(parseAbiParameters("uint256[], uint256[], uint256[], uint256[], uint256[], uint256[]"), [[3n], [], [], [], [], []]);
     case selector("getVote(uint256,uint256,uint256)"): {
@@ -44,6 +44,7 @@ function rpcResult(method, params) {
 beforeEach(async () => {
   tmp = mkdtempSync(join(tmpdir(), "gnosis-int-"));
   hang = false;
+  period = 1;
   rpcTargets = new Set();
   files = {
     [META]: JSON.stringify({ question: "Who?", fileURI: `/ipfs/${POLICY}/rules.txt`, rulingOptions: { type: "single-select", titles: ["Buyer", "Seller"] } }),
@@ -138,6 +139,18 @@ describe("Gnosis entry scripts", () => {
     const chunks = Array.from({ length: manifest.chunkCount }, (_, i) => readFileSync(join(dir, "chunks", `chunk-00${i}.txt`), "utf8")).join("");
     expect(chunks).toContain("primary document text");
     expect(chunks).toContain("court policy text");
+  });
+
+  it("without any evidence, the dossier stays unfinished only while the evidence period is open", async () => {
+    const chunkCount = async () => {
+      const r = await start("dossier-builder.mjs", ["5", "0"]).done;
+      expect(r).toMatchObject({ code: 0, stderr: "" });
+      return JSON.parse(readFileSync(join(tmp, "dossiers", "gnosis-5-r0", "manifest.json"), "utf8")).chunkCount;
+    };
+    period = 0;
+    expect(await chunkCount()).toBe(0);
+    period = 1;
+    expect(await chunkCount()).toBeGreaterThan(0);
   });
 
   it("leaves no manifest when the MetaEvidence is unavailable, so the next tick retries", async () => {

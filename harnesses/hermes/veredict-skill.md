@@ -24,8 +24,8 @@ MANDATORY PROTOCOL (in order):
 1. READ {{WORKDIR}}/agent-journal.jsonl (if it exists) to learn what was done before for dispute D round R. Skip journal lines about other disputes, and lines whose "network" is not "{{NETWORK}}" (lines without "network" belong to arbitrum). Your draw is already assigned above; do NOT use `--status` to pick a dispute.
 
 2. PHASE A — DOWNLOAD (deterministic, but you execute it on this tick if the dossier is missing):
-   - If {{DOSSIER}}/manifest.json does NOT exist: run `KLEROS_NETWORK={{NETWORK}} node {{WORKDIR}}/dossier-builder.mjs D R`.
-   - If manifest EXISTS but `chunkCount === 0` (evidence not yet submitted on-chain): do NOT consider it done. Write to the journal {"ts":"<iso>","network":"{{NETWORK}}","dispute":D,"action":"await-evidence","detail":"manifest exists but 0 chunks, retrying next tick"} and END with "AWAITING_EVIDENCE" (the dispatcher will launch a fresh agent for this draw on a later tick).
+   - If {{DOSSIER}}/manifest.json does NOT exist or its `chunkCount` is 0: run `KLEROS_NETWORK={{NETWORK}} node {{WORKDIR}}/dossier-builder.mjs D R`.
+   - If `chunkCount` is still 0 after running it (no evidence submitted yet, and the evidence period is open): do NOT decide. Write to the journal {"ts":"<iso>","network":"{{NETWORK}}","dispute":D,"action":"await-evidence","detail":"no evidence yet"} and END with "AWAITING_EVIDENCE" (the dispatcher will launch a fresh agent for this draw on a later tick).
    - If the dossier is complete (chunkCount > 0): proceed to Phase B.
 
 3. PHASE B — ANALYSIS AND DECISION (LLM only, do NOT touch the chain):
