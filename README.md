@@ -107,14 +107,19 @@ still has pending work, and never more than one per draw while a run is alive.
 Each agent receives a prompt bound to its own draw, so two simultaneous
 disputes never share a context window.
 
+Before that, the tick itself downloads the dossier of any draw that has none, with
+`dossier-builder.mjs` and no LLM. The agent starts as soon as there is evidence,
+even during the evidence period. While nobody submitted any, every tick looks
+again; when commit starts, the agent goes on with whatever there is.
+
 ### Pending work
 
 The predicate lives in `helpers/dossier-status.mjs` and is shared with the
 `--gate` view:
 
-- **Phase A** pending — dispute un-ruled and dossier not built
-  (`manifest.json` missing or `chunkCount === 0`).
-- **Phase B** pending — period is commit (1) and `decision.json`
+- **Phase A** pending — the download failed, so the agent runs the same script:
+  `manifest.json` is missing, or `chunkCount === 0` after the evidence period.
+- **Phase B** pending — period is evidence (0) or commit (1) and `decision.json`
   does not exist.
 - Ruled disputes never have pending work.
 

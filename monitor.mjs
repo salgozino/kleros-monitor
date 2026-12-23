@@ -27,7 +27,7 @@ import { getDisputeHeader } from "./helpers/dispute.mjs";
 import { getOurVoteIDs } from "./helpers/our-votes.mjs";
 import { isStaked } from "./helpers/kleros-liquid.mjs";
 import { dossierDir, dossierBuilt, pendingWork } from "./helpers/dossier-status.mjs";
-import { reconcile } from "./lib/dispatcher.mjs";
+import { isPidAlive, readClaim, reconcile } from "./lib/dispatcher.mjs";
 import { fanOut } from "./lib/networks.mjs";
 
 const execFile = promisify(execFileCb);
@@ -353,7 +353,18 @@ export function renderGateView(fresh, { now = Date.now(), workdir = WORKDIR } = 
 export async function runDispatchTick({ draws, cfg = loadConfig(process.env), deps } = {}) {
   const known = draws ?? (await collectKnownDraws());
   if (!known) return [];
-  return reconcile(actionableDraws(known), cfg, deps);
+  const active = actionableDraws(known);
+  await Promise.all(active.map(downloadDossier));
+  return reconcile(active, cfg, deps);
+}
+
+// Download the evidence of a draw that has no dossier yet, without an LLM. If
+// it fails, the agent runs the same script: see helpers/dossier-status.mjs.
+async function downloadDossier({ disputeID, roundID }) {
+  const dir = dossierDir(WORKDIR, disputeID, roundID);
+  if (dossierBuilt(dir) || isPidAlive(readClaim(dir)?.pid)) return;
+  const script = fileURLToPath(new URL("./dossier-builder.mjs", import.meta.url));
+  await execFile(process.execPath, [script, disputeID, String(roundID)], { timeout: 120_000 }).catch(() => {});
 }
 
 // Standalone execution guard — runs when invoked directly via `node monitor.mjs`.

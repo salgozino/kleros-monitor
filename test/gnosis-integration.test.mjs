@@ -73,11 +73,14 @@ beforeEach(async () => {
   url = `http://127.0.0.1:${server.address().port}`;
 
   mkdirSync(join(tmp, "bin"));
+  writeFileSync(join(tmp, "evidence.json"), "[]");
+  writeFileSync(join(tmp, "bin", "agent"), `#!/bin/sh\necho run >> ${tmp}/agent-ran\n`, { mode: 0o755 });
   writeFileSync(join(tmp, "bin", "kleros"), `#!/usr/bin/env node
+const fs = require("node:fs");
 const a = process.argv.slice(2);
 if (a[a.indexOf("--chain") + 1] !== "gnosis") process.exit(9);
 const key = a.slice(0, 2).join(" ");
-const out = { "dispute policy": { metaEvidenceUri: "/ipfs/${META}" }, "court get": { policy: a[2] === "21" ? "${COURT}" : null }, "evidence list": { items: [], hasMore: false }, "dispute get": { items: [] } };
+const out = { "dispute policy": { metaEvidenceUri: "/ipfs/${META}" }, "court get": { policy: a[2] === "21" ? "${COURT}" : null }, "evidence list": { items: JSON.parse(fs.readFileSync("${tmp}/evidence.json")), hasMore: false }, "dispute get": { items: [] } };
 console.log(JSON.stringify(out[key]));
 `, { mode: 0o755 });
 });
@@ -149,6 +152,37 @@ describe("Gnosis entry scripts", () => {
     expect(r.stdout).toMatch(/Disputa 5 · Ronda 0[^]*commit \(1\)/);
     expect(existsSync(lock)).toBe(true);
   }, 15_000);
+
+  describe("dispatch: the script downloads, the agent decides", () => {
+    const dir = () => join(tmp, "dossiers", "gnosis-5-r0");
+    const agentRuns = () => (existsSync(join(dir(), "agent-runs.jsonl")) ? readFileSync(join(dir(), "agent-runs.jsonl"), "utf8").match(/"spawned"/g)?.length ?? 0 : 0);
+    const chunkCount = () => JSON.parse(readFileSync(join(dir(), "manifest.json"), "utf8")).chunkCount;
+    const tick = () => start("monitor.mjs", ["--dispatch"], { AGENT_BIN: join(tmp, "bin", "agent") }).done;
+
+    it("waits without an agent while there is no evidence, and launches it as soon as there is", async () => {
+      period = 0;
+      expect(await tick()).toMatchObject({ code: 0, stdout: "", stderr: "" });
+      expect([agentRuns(), chunkCount()]).toEqual([0, 0]);
+      files[`Qm${"d".repeat(44)}`] = "the contract says so";
+      writeFileSync(join(tmp, "evidence.json"), JSON.stringify([{ id: "1", fileUri: `/ipfs/Qm${"d".repeat(44)}` }]));
+      expect((await tick()).stdout).toContain("spawned agent for gnosis dispute 5 round 0");
+      expect(agentRuns()).toBe(1);
+      expect(chunkCount()).toBeGreaterThan(0);
+    }, 15_000);
+
+    it("launches the agent when commit starts, even without evidence", async () => {
+      await tick();
+      expect(agentRuns()).toBe(1);
+      expect(chunkCount()).toBeGreaterThan(0);
+    });
+
+    it("launches the agent to download it itself when the script fails", async () => {
+      period = 0;
+      delete files[META];
+      await tick();
+      expect(agentRuns()).toBe(1);
+    });
+  });
 
   it("a stopped monitor releases its lock, so the next tick is not skipped", async () => {
     hang = true;

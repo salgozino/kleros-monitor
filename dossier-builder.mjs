@@ -175,8 +175,8 @@ export async function main(argv = process.argv.slice(2)) {
   } catch (e) {
     manifest.warnings.push(`kleros evidence list failed: ${String(e.message || e).slice(0, 160)}`);
   }
-  // Nothing to judge yet: chunkCount 0 keeps the dossier pending, so an agent is
-  // launched again later. Once commit starts we go on with whatever there is.
+  // Nothing to judge yet: chunkCount 0 makes the next tick look again. Once
+  // commit starts we go on with whatever there is.
   if (!evItems.length && (await getDisputeHeader(disputeID)).period === 0) {
     manifest.chunkCount = 0;
     writeFileSync(`${dir}/manifest.json`, JSON.stringify(manifest, null, 2));
