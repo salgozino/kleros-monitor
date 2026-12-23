@@ -46,7 +46,8 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-import { WORKDIR } from "./config.mjs";
+import { fileURLToPath } from "node:url";
+import { WORKDIR, NETWORK, NETWORKS } from "./config.mjs";
 import { PERIOD_NAMES } from "./constants.mjs";
 import { loadState } from "./helpers/state.mjs";
 import { getDisputeHeader } from "./helpers/dispute.mjs";
@@ -54,14 +55,14 @@ import { getCurrentRuling } from "./helpers/ruling.mjs";
 import { getFundedChoices, opposingFunding } from "./helpers/funding.mjs";
 import { getAllVotesWithJustifications } from "./helpers/votes.mjs";
 import { deriveJuror } from "./address.mjs";
+import { dossierDir as dossierPath } from "./helpers/dossier-status.mjs";
+import { fanOut } from "./lib/networks.mjs";
 
 // KLEROS_JUROR_ADDRESS exists ONLY for testing (simulate another juror) —
 // same convention as monitor.mjs.
 const OUR_JUROR = (process.env.KLEROS_JUROR_ADDRESS ?? deriveJuror()).toLowerCase();
 
-function dossierDir(disputeID, roundID) {
-  return `${WORKDIR}/dossiers/${disputeID}-r${roundID}`;
-}
+const dossierDir = (disputeID, roundID) => dossierPath(WORKDIR, disputeID, roundID);
 function markerPath(disputeID, roundID) {
   return `${dossierDir(disputeID, roundID)}/appeal-review.json`;
 }
@@ -373,6 +374,8 @@ function renderGateView(pending) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
+  // The rulings and funding helpers only read Kleros v2 contracts.
+  if (NETWORK !== "arbitrum") throw new Error(`appeal review is not supported on ${NETWORK} yet`);
   const gateMode = argv.includes("--gate");
 
   const draws = knownDraws();
@@ -413,7 +416,8 @@ export async function main(argv = process.argv.slice(2)) {
 
 // Standalone execution guard.
 if (import.meta.url === new URL(process.argv[1], "file://").href) {
-  main(process.argv.slice(2)).catch((e) => {
+  const args = process.argv.slice(2);
+  fanOut(fileURLToPath(import.meta.url), args, NETWORKS).then((done) => done || main(args)).catch((e) => {
     console.error(`[phase-d-appeal-review] ERROR: ${e.message || e}`);
     process.exitCode = 1;
   });

@@ -22,10 +22,9 @@ import { statSync as fsStatSync } from "node:fs";
 
 import { CORE, DISPUTERESOLVER, DRT, RPC_URLS, IPFS_GATEWAYS, WORKDIR, EVIDENCE_CHAIN } from "./config.mjs";
 import { rpcWithRetry, getLogs } from "./helpers/rpc.mjs";
+import { dossierDir } from "./helpers/dossier-status.mjs";
 import { fetchIpfs } from "./helpers/ipfs.mjs";
 import { sleep } from "./helpers/utils.mjs";
-
-const DOSSIER_DIR = `${WORKDIR}/dossiers`;
 
 // Extract text from a file based on its type. Returns { text, meta } or null.
 function extractText(filePath, mime) {
@@ -70,7 +69,7 @@ export async function main(argv = process.argv.slice(2)) {
   const [disputeID, roundArg] = argv;
   if (!disputeID) { console.error("usage: dossier-builder.mjs <disputeID> [round]"); process.exit(1); }
 
-  const dir = `${DOSSIER_DIR}/${disputeID}-r${roundArg ?? 0}`;
+  const dir = dossierDir(WORKDIR, disputeID, roundArg ?? 0);
   mkdirSync(`${dir}/evidence`, { recursive: true });
   mkdirSync(`${dir}/chunks`, { recursive: true });
 

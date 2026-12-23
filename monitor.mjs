@@ -14,11 +14,12 @@
 // Safety: never touches the private key, never broadcasts anything. Read-only.
 
 import { execFile as execFileCb } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { encodeFunctionData, decodeFunctionResult } from "viem";
 
-import { CORE, WORKDIR, loadConfig } from "./config.mjs";
+import { CORE, WORKDIR, NETWORKS, loadConfig } from "./config.mjs";
 import { TOPIC_DRAW, PERIOD_NAMES, INIT_LOOKBACK_BLOCKS } from "./constants.mjs";
 import { deriveJuror } from "./address.mjs";
 import ROUND_ABI from "./abis/round.mjs";
@@ -28,6 +29,7 @@ import { hex } from "./helpers/utils.mjs";
 import { getDisputeHeader } from "./helpers/dispute.mjs";
 import { dossierDir, dossierBuilt, pendingWork } from "./helpers/dossier-status.mjs";
 import { reconcile } from "./lib/dispatcher.mjs";
+import { fanOut } from "./lib/networks.mjs";
 
 const execFile = promisify(execFileCb);
 
@@ -352,7 +354,8 @@ export async function runDispatchTick({ draws, cfg = loadConfig(process.env), de
 }
 
 // Standalone execution guard — runs when invoked directly via `node monitor.mjs`.
-if (import.meta.url === new URL(process.argv[1], "file://").href) {
+if (import.meta.url === new URL(process.argv[1], "file://").href
+    && !(await fanOut(fileURLToPath(import.meta.url), process.argv.slice(2), NETWORKS))) {
   acquireLock();
   const standaloneArgv = process.argv.slice(2);
   const standaloneGate = standaloneArgv.includes("--gate");

@@ -21,6 +21,14 @@ dotenv.config({ path: join(__dirname, ".env") });
 // REQUIRED — throws if missing or empty; no sane default exists for these.
 const REQUIRED = ["WORKDIR", "COURT_ID", "KLEROS_JUROR_HOME"];
 
+// Networks this monitor can serve. One process serves one network, chosen by
+// KLEROS_NETWORK; NETWORKS lists the enabled ones (see lib/networks.mjs).
+const NETWORK_RPC = {
+  arbitrum: { key: "RPC_URLS" },
+  gnosis: { key: "GNOSIS_RPC_URLS" },
+};
+const DEFAULT_NETWORK = "arbitrum";
+
 // Default RPC endpoints for Arbitrum One (public, no key required).
 const DEFAULT_RPC_URLS = [
   "https://arb1.arbitrum.io/rpc", // official; generous getLogs ranges
@@ -38,6 +46,7 @@ const DEFAULT_IPFS_GATEWAYS = [
 // Override via .env only when targeting a fork or test deployment.
 const DEFAULTS = {
   RPC_URLS: DEFAULT_RPC_URLS,
+  GNOSIS_RPC_URLS: ["https://rpc.gnosischain.com"],
   IPFS_GATEWAYS: DEFAULT_IPFS_GATEWAYS,
   CORE: "0x991d2df165670b9cac3B022f4B68D65b664222ea", // KlerosCore proxy
   PNK: "0x330bD769382cFc6d50175903434CCC8D206DCAE5", // PNK token
@@ -60,7 +69,7 @@ const DEFAULTS = {
  * REQUIRED field is missing or empty.
  *
  * @param {Record<string, string | undefined>} env
- * @returns {{ WORKDIR: string, COURT_ID: string, KLEROS_JUROR_HOME: string,
+ * @returns {{ NETWORKS: string[], NETWORK: string, WORKDIR: string, COURT_ID: string, KLEROS_JUROR_HOME: string,
  *             RPC_URLS: string[], IPFS_GATEWAYS: string[], CORE: string,
  *             PNK: string, SORT: string, DISPUTERESOLVER: string,
  *             DRT: string, EVIDENCE_CHAIN: string, HARNESS: string,
@@ -103,14 +112,26 @@ export function loadConfig(env) {
     return raw.split(/[\s,]+/).filter(Boolean);
   }
 
+  const NETWORKS = (env.NETWORKS?.trim() || DEFAULT_NETWORK).split(/[\s,]+/).filter(Boolean);
+  const NETWORK = env.KLEROS_NETWORK?.trim() || DEFAULT_NETWORK;
+  for (const name of [...NETWORKS, NETWORK]) {
+    if (!Object.hasOwn(NETWORK_RPC, name)) {
+      throw new Error(`Unknown network: ${name} (supported: ${Object.keys(NETWORK_RPC).join(", ")})`);
+    }
+  }
+
   return {
+    // Networks: all the enabled ones, and the one this process serves.
+    NETWORKS,
+    NETWORK,
+
     // Required fields (already validated above).
     WORKDIR: env.WORKDIR,
     COURT_ID: env.COURT_ID,
     KLEROS_JUROR_HOME: env.KLEROS_JUROR_HOME,
 
     // Array fields — support JSON override via env.
-    RPC_URLS: parseArray("RPC_URLS"),
+    RPC_URLS: parseArray(NETWORK_RPC[NETWORK].key),
     IPFS_GATEWAYS: parseArray("IPFS_GATEWAYS"),
 
     // Address fields — fall back to Arbitrum One defaults.
@@ -142,6 +163,8 @@ export function loadConfig(env) {
 // dotenv/config has already populated process.env from .env before this runs.
 const _cfg = loadConfig(process.env);
 
+export const NETWORKS = _cfg.NETWORKS;
+export const NETWORK = _cfg.NETWORK;
 export const WORKDIR = _cfg.WORKDIR;
 export const COURT_ID = _cfg.COURT_ID;
 export const KLEROS_JUROR_HOME = _cfg.KLEROS_JUROR_HOME;

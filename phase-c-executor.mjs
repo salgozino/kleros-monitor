@@ -47,8 +47,11 @@
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { WORKDIR, KLEROS_JUROR_HOME } from "./config.mjs";
+import { WORKDIR, KLEROS_JUROR_HOME, NETWORK, NETWORKS } from "./config.mjs";
+import { dossierDir } from "./helpers/dossier-status.mjs";
+import { fanOut } from "./lib/networks.mjs";
 import { loadState, STATE_FILE } from "./helpers/state.mjs";
 
 // --home flag: routes kleros-juror to the operator's key directory.
@@ -98,7 +101,7 @@ function saveClosed(closed) {
 // Cross-checks dispute/round against the folder identity so a stray/copied
 // decision.json from another dispute can never get acted on by mistake.
 function readDecision(dispute, round) {
-  const p = `${WORKDIR}/dossiers/${dispute}-r${round}/decision.json`;
+  const p = `${dossierDir(WORKDIR, dispute, round)}/decision.json`;
   if (!existsSync(p)) return null;
   try {
     const d = JSON.parse(readFileSync(p, "utf8"));
@@ -116,7 +119,7 @@ function readDecision(dispute, round) {
 // Returns null on: file missing, JSON parse error, missing `answers`, non-array, or empty array.
 // Never throws.
 function readTemplateAnswers(dispute, round) {
-  const p = `${WORKDIR}/dossiers/${dispute}-r${round}/template.json`;
+  const p = `${dossierDir(WORKDIR, dispute, round)}/template.json`;
   try {
     const txt = readFileSync(p, "utf8");
     const obj = JSON.parse(txt);
@@ -148,7 +151,7 @@ function klerosCommit(dispute, round, votes, choice) {
 }
 
 function klerosReveal(dispute, round, votes, choice) {
-  const verdictPath = `${WORKDIR}/dossiers/${dispute}-r${round}/verdict.md`;
+  const verdictPath = `${dossierDir(WORKDIR, dispute, round)}/verdict.md`;
   const base = ["reveal", "--dispute", String(dispute), "--round", String(round), "--votes", votes, "--choice", String(choice), "--justification", `@${verdictPath}`, ...HOME_ARGS];
   const sim = execFileSync("kleros-juror", [...base], { encoding: "utf8", timeout: 90_000 });
   const simJson = JSON.parse(sim);
@@ -213,6 +216,9 @@ function processDraw(key, onchainVotes, closed) {
 }
 
 export function main(argv = process.argv.slice(2)) {
+  // kleros-juror only knows Arbitrum: on another network it would act on the
+  // unrelated dispute that has the same ID there.
+  if (NETWORK !== "arbitrum") throw new Error(`voting is not supported on ${NETWORK} yet`);
   const st = loadState();
   if (!st || !st.seen || Object.keys(st.seen).length === 0) {
     // Silent: nothing to do, don't notify (watchdog pattern).
@@ -241,5 +247,12 @@ export function main(argv = process.argv.slice(2)) {
 
 // Standalone execution guard — runs when invoked directly via `node phase-c-executor.mjs`.
 if (import.meta.url === new URL(process.argv[1], "file://").href) {
-  try { main(process.argv.slice(2)); } catch (e) { log(`ERROR ${e.message || e}`); process.exitCode = 1; }
+  try {
+    const args = process.argv.slice(2);
+    if (!(await fanOut(fileURLToPath(import.meta.url), args, NETWORKS))) main(args);
+  } catch (e) {
+    log(`ERROR ${e.message || e}`);
+    console.error(`ERROR ${e.message || e}`);
+    process.exitCode = 1;
+  }
 }

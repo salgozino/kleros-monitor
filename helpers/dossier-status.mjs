@@ -12,10 +12,15 @@
 // Ruled disputes never have pending work.
 
 import { existsSync, readFileSync } from "node:fs";
+import { NETWORK } from "../config.mjs";
+
+// Dispute IDs repeat across networks. Arbitrum keeps its original unprefixed
+// names; every other network is prefixed.
+export const NETWORK_PREFIX = NETWORK === "arbitrum" ? "" : `${NETWORK}-`;
 
 /** Directory holding every artifact for one (dispute, round) draw. */
 export function dossierDir(workdir, disputeID, roundID) {
-  return `${workdir}/dossiers/${disputeID}-r${roundID}`;
+  return `${workdir}/dossiers/${NETWORK_PREFIX}${disputeID}-r${roundID}`;
 }
 
 /** True when manifest.json exists and reports at least one chunk. */

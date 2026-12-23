@@ -108,6 +108,7 @@ function loadCosts() {
   if (fs.existsSync(JOURNAL)) for (const line of fs.readFileSync(JOURNAL, 'utf8').split('\n')) {
     if (!line.trim()) continue; let r; try { r = JSON.parse(line); } catch { continue; }
     if (!r.session_id) continue;
+    if (r.network && r.network !== 'arbitrum') continue; // this report covers Arbitrum only
     const ds = String(r.dispute ?? '').match(/\d+/g) || [];
     if (!journal.has(r.session_id)) journal.set(r.session_id, new Set());
     ds.forEach((d) => journal.get(r.session_id).add(+d));
