@@ -38,6 +38,9 @@
 // responsible for keeping it clean public markdown only (no session ids, no
 // machine-parseable headers): whatever is in that file goes on-chain as-is.
 //
+// Kleros V1 (Gnosis) has no on-chain text: there the file is signed and posted to
+// Kleros's justification service right before the reveal.
+//
 // Safety: simulate is the default; only --broadcast sends. This script is
 // invoked WITH --broadcast by the cron job (the human already approved the
 // on-chain action when the LLM wrote decision.json + verdict.md).
@@ -61,6 +64,10 @@ const HOME_ARGS = ["--home", KLEROS_JUROR_HOME];
 
 // Derive CORE from config (not from constants — operator may override).
 import { CORE } from "./config.mjs";
+
+// kleros-juror only knows Kleros V2 on Arbitrum. The other networks run V1,
+// where helpers/v1-voting.mjs signs with the same key.
+const V2 = NETWORK === "arbitrum";
 
 // Broadcast is controlled by env var (scheduler passes no CLI args reliably).
 const BROADCAST = process.env.PHASE_C_BROADCAST === "1";
@@ -161,27 +168,15 @@ function klerosReveal(dispute, round, votes, choice) {
   return { broadcast: true, json: JSON.parse(out) };
 }
 
-// kleros-juror only knows Kleros V2 on Arbitrum; the other networks run V1.
-const voter = NETWORK === "arbitrum"
-  ? { status: klerosStatus, commit: klerosCommit, reveal: klerosReveal }
-  : {
-    status: (dispute, round, votes) => v1.status(dispute, round, votes.split(",")),
-    commit: (dispute, round, votes, choice) => v1.commit(dispute, round, votes.split(","), choice, { broadcast: BROADCAST }),
-    reveal: (dispute, round, votes) => v1.reveal(dispute, round, votes.split(","), {
-      broadcast: BROADCAST,
-      justification: readFileSync(`${dossierDir(WORKDIR, dispute, round)}/verdict.md`, "utf8"),
-    }),
-  };
-
 async function processDraw(key, onchainVotes, closed) {
   const [dispute, round] = key.split("/");
   const votes = onchainVotes.join(",");
   const v = readDecision(dispute, round);
-  if (!v) {
+  if (!v && V2) {
     log(`draw ${key}: no decision.json yet (Fase B pending) — skip`);
     return;
   }
-  const status = await voter.status(dispute, round, votes);
+  const status = V2 ? klerosStatus(dispute, round, votes) : await v1.status(dispute, round, onchainVotes);
   if (status.parseError) throw new Error(`status error ${status.parseError}`);
   const period = status.period;
   if (period === "execution") {
@@ -191,6 +186,22 @@ async function processDraw(key, onchainVotes, closed) {
     return;
   }
   const actionReq = status.actionRequired;
+
+  // On V1 the committed choice is recovered from the chain, so a reveal needs
+  // nothing from the dossier and no file problem below can stop it.
+  if (!V2 && actionReq === "reveal") {
+    log(`draw ${key}: REVEAL broadcast=${BROADCAST}`);
+    const r = await v1.reveal(dispute, round, onchainVotes, {
+      broadcast: BROADCAST,
+      justificationFile: `${dossierDir(WORKDIR, dispute, round)}/verdict.md`,
+    });
+    log(`draw ${key}: reveal result ${JSON.stringify(r)}`);
+    return;
+  }
+  if (!v) {
+    log(`draw ${key}: no decision.json yet (Fase B pending) — skip`);
+    return;
+  }
 
   // Vote-safety guard: cross-validate CHOICE against the dossier's actual
   // ruling range before any on-chain call. Fail-closed on all failure modes.
@@ -217,12 +228,14 @@ async function processDraw(key, onchainVotes, closed) {
 
   if (period === "commit" && (actionReq === "commit" || actionReq === "commit_or_reveal")) {
     log(`draw ${key}: COMMIT choice=${v.choice} broadcast=${BROADCAST}`);
-    const r = await voter.commit(dispute, round, votes, v.choice);
+    const r = V2
+      ? klerosCommit(dispute, round, votes, v.choice)
+      : await v1.commit(dispute, round, onchainVotes, v.choice, { broadcast: BROADCAST });
     log(`draw ${key}: commit result ${JSON.stringify(r.json || r.simJson || r).slice(0, 200)}`);
   } else if (period === "vote" && actionReq === "reveal") {
     log(`draw ${key}: REVEAL choice=${v.choice} broadcast=${BROADCAST}`);
-    const r = await voter.reveal(dispute, round, votes, v.choice);
-    log(`draw ${key}: reveal result ${JSON.stringify(r.json || r.simJson || r).slice(0, 200)}`);
+    const r = klerosReveal(dispute, round, votes, v.choice);
+    log(`draw ${key}: reveal result ${JSON.stringify(r.json || r.simJson).slice(0, 200)}`);
   } else {
     log(`draw ${key}: period=${period} actionReq=${actionReq} — wait`);
   }
@@ -245,7 +258,7 @@ export async function main(argv = process.argv.slice(2)) {
     } catch (e) {
       // One failing draw must not cost us the votes of the others.
       // stderr plus the exit code is what the scheduler reports to the operator.
-      const line = `draw ${key}: ERROR ${e.message || e}`;
+      const line = `draw ${key}: ERROR ${e.shortMessage || e.message || e}`;
       log(line);
       console.error(line);
       failed++;

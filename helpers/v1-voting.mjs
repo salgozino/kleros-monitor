@@ -5,6 +5,7 @@
 // juror key, and the committed choice is recovered from the commit itself, so a
 // lost or edited file can never prevent a reveal.
 
+import { readFileSync } from "node:fs";
 import { createPublicClient, createWalletClient, encodePacked, fallback, http, keccak256, parseAbi, zeroHash } from "viem";
 import { gnosis } from "viem/chains";
 import { jurorAccount } from "../address.mjs";
@@ -13,6 +14,7 @@ import { PERIOD_NAMES } from "../constants.mjs";
 
 const JUSTIFICATION_URL = "https://kleros-api.netlify.app/.netlify/functions/put-justification";
 const RECEIPT_TIMEOUT_MS = 60_000;
+const MAX_CHOICES = 1000n; // far above any ballot we vote; keeps the reveal search short
 const ABI = parseAbi([
   "function disputes(uint256) view returns (uint96 subcourtID, address arbitrated, uint256 numberOfChoices, uint8 period, uint256 lastPeriodChange, uint256 drawsInRound, uint256 commitsInRound, bool ruled)",
   "function getDispute(uint256) view returns (uint256[] votesLengths, uint256[], uint256[], uint256[], uint256[], uint256[])",
@@ -58,44 +60,49 @@ const commitment = (choice, salt) => keccak256(encodePacked(["uint256", "uint256
 
 /** Simulate, and with `broadcast` send and wait until it is mined. */
 async function send(functionName, args, broadcast) {
-  const { request } = await client.simulateContract({ account: account(), address: CORE, abi: ABI, functionName, args });
+  // viem's full message lists the arguments, and the salt is one of them.
+  const { request } = await client.simulateContract({ account: account(), address: CORE, abi: ABI, functionName, args })
+    .catch((e) => { throw new Error(e.shortMessage ?? `${functionName} simulation failed`); });
   if (!broadcast) return { ok: true, broadcast };
-  const hash = await createWalletClient({ chain: gnosis, transport }).writeContract(request);
+  const hash = await createWalletClient({ chain: gnosis, transport }).writeContract(request)
+    .catch((e) => { throw new Error(e.shortMessage ?? `${functionName} could not be sent`); });
   const receipt = await client.waitForTransactionReceipt({ hash, timeout: RECEIPT_TIMEOUT_MS });
   if (receipt.status !== "success") throw new Error(`${functionName} reverted in ${hash}`);
   return { ok: true, broadcast, hash };
 }
 
 export async function commit(dispute, round, voteIDs, choice, { broadcast }) {
+  // The contract only sees a hash now: it would refuse the choice at the reveal.
+  const [, , accepted] = await read("disputes", [BigInt(dispute)]);
+  if (choice > accepted || choice > MAX_CHOICES) throw new Error(`choice ${choice} is not accepted by the contract (0 to ${accepted})`);
   const open = (await readSeats(dispute, round, voteIDs)).filter((s) => s.commit === zeroHash).map((s) => s.id);
   return send("castCommit", [BigInt(dispute), open, commitment(BigInt(choice), await saltFor(dispute, round))], broadcast);
 }
 
-export async function reveal(dispute, round, voteIDs, { broadcast, justification }) {
+export async function reveal(dispute, round, voteIDs, { broadcast, justificationFile }) {
   const seats = (await readSeats(dispute, round, voteIDs)).filter((s) => s.commit !== zeroHash && !s.voted);
   const salt = await saltFor(dispute, round);
-  const [, , choices] = await read("disputes", [BigInt(dispute)]);
   let choice = 0n;
-  while (choice <= choices && commitment(choice, salt) !== seats[0].commit) choice++;
-  if (choice > choices) throw new Error("the stored commit was not made with this key and salt: reveal it where it was committed");
+  while (choice <= MAX_CHOICES && commitment(choice, salt) !== seats[0].commit) choice++;
+  if (choice > MAX_CHOICES) throw new Error("the stored commit was not made with this key and salt: reveal it where it was committed");
   const open = seats.map((s) => s.id);
 
   // The service only accepts seats that have not voted, so it goes first; the
   // vote is sent whatever the service answers.
   let failure = null;
   if (broadcast) {
-    await postJustification({ dispute: BigInt(dispute), round: BigInt(round), voteIDs: open, text: justification }).catch((e) => { failure = e; });
+    await postJustification({ dispute: BigInt(dispute), round: BigInt(round), voteIDs: open, file: justificationFile }).catch((e) => { failure = e; });
   }
   const result = await send("castVote", [BigInt(dispute), open, choice, salt], broadcast);
   if (failure) throw new Error(`vote revealed (${result.hash}), but its justification was not published: ${failure.message}`);
-  return result;
+  return { ...result, choice: String(choice) };
 }
 
 /** Publish the text of a vote on Kleros's justification service, signed by the juror. */
-export async function postJustification({ dispute, round, voteIDs, text }) {
+async function postJustification({ dispute, round, voteIDs, file }) {
   const juror = account();
   // Key order is part of what the service verifies.
-  const justification = { appeal: Number(round), disputeID: String(dispute), justification: text.trimEnd(), voteIDs: voteIDs.map(String) };
+  const justification = { appeal: Number(round), disputeID: String(dispute), justification: readFileSync(file, "utf8").trimEnd(), voteIDs: voteIDs.map(String) };
   const [signature, derivedSignature] = await Promise.all([
     juror.signMessage({ message: JSON.stringify(justification) }),
     juror.signMessage({ message: `Sign this to confirm derived account address ${juror.address}. This will be used to provide justifications.` }),
