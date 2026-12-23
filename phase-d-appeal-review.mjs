@@ -16,9 +16,19 @@
 //      marker and alerts exactly once. A failed dispute-header read (RPC)
 //      is silently retried next tick; a failed currentRuling read or a
 //      malformed decision.json is alerted and retried, never marked.
-//   3. If our choice matches the ruling AND it isn't tied, nothing to review:
-//      writes a lightweight "coherent" marker (deterministic, no judgment
-//      involved) so the gate stops re-checking this dispute every tick.
+//   3. If our choice matches the ruling, it isn't tied AND nobody has funded
+//      an appeal for any OTHER choice, nothing to review YET. This is NOT
+//      final: while the dispute sits in Appeal the ruling can still be
+//      flipped by someone funding another choice (dispute #339: we were with
+//      the 3-1-1 majority, the dispute was marked "coherent" the instant it
+//      entered Appeal, and 3h later a one-sided fundAppeal flipped the ruling
+//      to "No"). So no marker is written here; the dispute is simply
+//      re-checked every tick until it leaves Appeal. When it does leave
+//      Appeal (Execution), a deterministic "coherent" marker is written so
+//      the gate stops re-checking it forever.
+//      Funding is read from DisputeKit.getFundedChoices; currentRuling's
+//      `overridden` flag is deliberately NOT used (it only flips once the
+//      window has closed — too late to act on).
 //   4. If our choice DIVERGES from the ruling, OR the ruling is tied
 //      (which resolves to "refuse to arbitrate" by default — see dispute
 //      #217), that is a judgment call: the script prints full context so an
@@ -41,6 +51,7 @@ import { PERIOD_NAMES } from "./constants.mjs";
 import { loadState } from "./helpers/state.mjs";
 import { getDisputeHeader } from "./helpers/dispute.mjs";
 import { getCurrentRuling } from "./helpers/ruling.mjs";
+import { getFundedChoices, opposingFunding } from "./helpers/funding.mjs";
 import { getAllVotesWithJustifications } from "./helpers/votes.mjs";
 import { deriveJuror } from "./address.mjs";
 
@@ -100,7 +111,13 @@ function knownDraws() {
 // object describing what the deterministic layer could establish.
 async function classify(draw) {
   const { disputeID, roundID } = draw;
-  if (existsSync(markerPath(disputeID, roundID))) return null; // already handled
+  // A marker is final EXCEPT the provisional "coherent" one (see below): that
+  // one only means "no opposing funding yet" and must not stop the watch.
+  if (existsSync(markerPath(disputeID, roundID))) {
+    let marker = null;
+    try { marker = JSON.parse(readFileSync(markerPath(disputeID, roundID), "utf8")); } catch { /* unreadable => treat as final */ }
+    if (!marker || !marker.provisional) return null; // already handled
+  }
 
   // A failed header read is a transient RPC problem, and at this point we do
   // not even know whether the dispute is in Appeal. Alerting here would fire
@@ -112,7 +129,12 @@ async function classify(draw) {
   } catch {
     return null;
   }
-  if (dispute.period !== 3) return null; // only Appeal is actionable here
+  if (dispute.period !== 3) {
+    // Left Appeal (Execution): the window is closed, nothing more can change.
+    // Turn a provisional "coherent" marker into a final one so we stop re-checking.
+    finalizeProvisionalMarker(disputeID, roundID);
+    return null; // only Appeal is actionable here
+  }
 
   if (!existsSync(decisionPath(disputeID, roundID))) {
     // We were drawn but never recorded a decision. Once the dispute is in
@@ -142,7 +164,24 @@ async function classify(draw) {
     return { disputeID, roundID, dispute, decision, error: `currentRuling failed: ${e.message || e}` };
   }
 
-  const reviewNeeded = needsReview(decision.choice, ruling);
+  // Appeal funding for any choice other than the current winner. A failed read
+  // must NOT be silently treated as "no funding": it is alerted + retried.
+  let funded = [];
+  let fundingError = null;
+  try {
+    funded = await getFundedChoices(disputeID, roundID);
+  } catch (e) {
+    fundingError = `getFundedChoices failed: ${e.message || e}`;
+  }
+  const opposing = opposingFunding(funded, ruling.ruling);
+  const fundingAlert = opposing.length > 0;
+  const divergent = needsReview(decision.choice, ruling);
+  // Cannot tell whether someone funded another choice AND nothing else already
+  // calls for a review: do not pretend it is clean. Alert + retry, no marker.
+  if (fundingError && !divergent) {
+    return { disputeID, roundID, dispute, decision, ruling, error: fundingError };
+  }
+  const reviewNeeded = divergent || fundingAlert;
 
   // Fetch every OTHER juror's full public justification so the agent that
   // writes appeal-review.json is never reasoning from our own verdict.md
@@ -178,7 +217,7 @@ async function classify(draw) {
     }
   }
 
-  return { disputeID, roundID, dispute, decision, ruling, reviewNeeded, otherVotes };
+  return { disputeID, roundID, dispute, decision, ruling, reviewNeeded, otherVotes, funded, opposing, fundingAlert, fundingError };
 }
 
 // Both markers may be the first file ever written under this dossier (a
@@ -188,16 +227,35 @@ function writeMarker(disputeID, roundID, payload) {
   writeFileSync(markerPath(disputeID, roundID), JSON.stringify(payload, null, 2));
 }
 
+// Provisional: written while the dispute is still in Appeal. `provisional: true`
+// tells classify() to KEEP watching for opposing appeal funding. It is rewritten
+// (not alerted) every tick, so checkedAt shows the watch is alive.
 function writeCoherentMarker(disputeID, roundID, ruling, decision) {
   writeMarker(disputeID, roundID, {
     reviewed: true,
     needed: false,
-    reason: "our choice matched the current ruling and it is not tied",
+    provisional: true,
+    reason: "our choice matches the current ruling, it is not tied and no other choice is funded (still in Appeal: re-checked every tick)",
     ourChoice: decision.choice,
     ruling: ruling.ruling,
     tied: ruling.tied,
     checkedAt: new Date().toISOString(),
   });
+}
+
+// Called once the dispute has left Appeal: the provisional marker becomes final.
+function finalizeProvisionalMarker(disputeID, roundID) {
+  const path = markerPath(disputeID, roundID);
+  if (!existsSync(path)) return;
+  let marker;
+  try { marker = JSON.parse(readFileSync(path, "utf8")); } catch { return; }
+  if (!marker || !marker.provisional) return;
+  const { provisional, ...rest } = marker;
+  writeFileSync(path, JSON.stringify({
+    ...rest,
+    reason: "our choice matched the ruling, it was not tied and no other choice was funded during the whole Appeal window",
+    finalizedAt: new Date().toISOString(),
+  }, null, 2));
 }
 
 // Written when we never voted in this round: nothing to review, and the
@@ -236,11 +294,19 @@ function renderWorkerAlert(pending) {
     lines.push(`Dossier: ${dossierDir(p.disputeID, p.roundID)}`);
     lines.push(`Verdict publicado: ${dossierDir(p.disputeID, p.roundID)}/verdict.md`);
     lines.push("");
+    if (p.fundingAlert) {
+      lines.push(`💸 ALGUIEN FONDEÓ UNA APELACIÓN PARA OTRA OPCIÓN: choices fondeadas = [${p.funded.join(", ")}], ruling actual = ${p.ruling.ruling}, opciones en contra = [${p.opposing.join(", ")}].`);
+      lines.push("   Con un solo lado fondeado, ese lado gana al cerrar la ventana aunque el panel haya votado otra cosa");
+      lines.push("   (dispute #339). Si nadie fondea la otra opción, el ruling se da vuelta.");
+    }
     if (p.ruling.tied) {
       lines.push("⚖️ El panel quedó EMPATADO — por default resuelve en 'refuse to arbitrate'.");
-    } else {
+    } else if (Number(p.ruling.ruling) !== Number(p.decision.choice)) {
       lines.push("⚖️ El ruling actual DIVERGE de nuestro voto.");
+    } else if (p.fundingAlert) {
+      lines.push("⚖️ Hoy el ruling COINCIDE con nuestro voto, pero el fondeo de arriba puede darlo vuelta.");
     }
+    if (p.fundingError) lines.push(`⚠️ No se pudo leer el fondeo de la apelación (${p.fundingError}); el aviso de arriba puede estar incompleto.`);
     lines.push("");
     if (p.otherVotes?.error) {
       lines.push(`⚠️ No se pudieron traer los votos/justificaciones de los demás jurados: ${p.otherVotes.error}`);

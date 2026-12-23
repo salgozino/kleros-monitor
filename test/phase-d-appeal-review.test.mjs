@@ -151,6 +151,7 @@ describe("phase-d-appeal-review — full classify() path with mocked RPC", () =>
   const ROUND_INFO_SEL = "0x8a9bb02a"; // KlerosCore.getRoundInfo(uint256,uint256)
   const DISPUTE_KITS_SEL = "0xacdbf51d"; // KlerosCore.disputeKits(uint256)
   const VOTE_INFO_SEL = "0xa7cc08fe"; // DisputeKit.getVoteInfo(uint256,uint256,uint256)
+  const FUNDED_SEL = "0x65540b96"; // DisputeKit.getFundedChoices(uint256)
   const DK_ADDRESS = "0x70B464be85A547144C72485eBa2577E5D3A45421";
   const OTHER_JUROR = "0x93aa2f8e5ce8288d57f8785f5a40a60a42fd925e";
   const THIRD_JUROR = "0x70239816581afff150814b46c831e2e5f9e3bf4c";
@@ -208,7 +209,7 @@ describe("phase-d-appeal-review — full classify() path with mocked RPC", () =>
         result = "0x" + word(34) + word(0) + word(chain.period) + word(0) + word(1);
       } else if (data.startsWith(RULING_SEL)) {
         if (chain.fail === "ruling") throw new Error("mock RPC down");
-        result = "0x" + word(chain.ruling) + word(chain.tied ? 1 : 0) + word(0);
+        result = "0x" + word(chain.ruling) + word(chain.tied ? 1 : 0) + word(chain.overridden ? 1 : 0);
       } else if (data.startsWith(ROUND_INFO_SEL)) {
         if (chain.fail === "roundinfo") throw new Error("mock RPC down");
         // Minimal valid getRoundInfo tuple: disputeKitID=1, rest zeroed,
@@ -222,6 +223,11 @@ describe("phase-d-appeal-review — full classify() path with mocked RPC", () =>
         if (!slot) throw new Error(`mock: getVoteInfo out of range (${voteID})`);
         result = "0x" + slot.account.slice(2).toLowerCase().padStart(64, "0") + word(0)
           + word(slot.choice) + word(slot.voted === false ? 0 : 1);
+      } else if (data.startsWith(FUNDED_SEL)) {
+        if (chain.fail === "funded") throw new Error("mock RPC down");
+        const f = chain.funded ?? [];
+        // dynamic uint256[]: offset, length, items...
+        result = "0x" + word(0x20) + word(f.length) + f.map(word).join("");
       } else if (data.startsWith(DISPUTE_KITS_SEL)) {
         if (chain.fail === "disputekits") throw new Error("mock RPC down");
         result = "0x" + word(0).slice(0, 24) + DK_ADDRESS.slice(2).toLowerCase();
@@ -548,5 +554,111 @@ describe("phase-d-appeal-review — full classify() path with mocked RPC", () =>
     expect(alert).toContain("first cast");
     expect(alert).toContain("second cast");
     expect(alert).toContain("AMBIGUO");
+  });
+
+  // ── Appeal-funding watch (dispute #339 regression) ──────────────────────
+  // We were with the 3-1-1 majority ("Yes"=2). Phase D marked the dispute
+  // coherent the instant it entered Appeal and never looked again; hours later
+  // someone funded ONLY "No"(1) and the ruling flipped. The marker written
+  // while in Appeal must therefore be provisional and the funding re-checked.
+  describe("appeal funding watch", () => {
+    const markerFile = () => join(workdir, "dossiers", "217-r0", "appeal-review.json");
+    const readMarker = () => JSON.parse(readFileSync(markerFile(), "utf8"));
+    beforeEach(() => {
+      // our choice = 2 = the ruling (coherent at first sight)
+      writeFileSync(join(workdir, "dossiers", "217-r0", "decision.json"), JSON.stringify({ dispute: 217, round: 0, choice: 2 }));
+    });
+
+    it("coherent + no funding: silent, writes a PROVISIONAL marker (not final)", async () => {
+      chain = { period: 3, ruling: 2, tied: false, fail: null, funded: [] };
+      expect(await run([])).toBe("");
+      const m = readMarker();
+      expect(m.needed).toBe(false);
+      expect(m.provisional).toBe(true);
+    });
+
+    it("#339 REGRESSION: after the provisional marker exists, a funding for ANOTHER choice still raises the alert", async () => {
+      chain = { period: 3, ruling: 2, tied: false, fail: null, funded: [] };
+      expect(await run([])).toBe(""); // tick 1: coherent, provisional marker written
+      expect(readMarker().provisional).toBe(true);
+
+      chain = { period: 3, ruling: 2, tied: false, fail: null, funded: [1] }; // someone funds "No"
+      const alert = await run([]);
+      expect(alert).toContain("Disputa 217");
+      expect(alert).toContain("FONDEÓ UNA APELACIÓN");
+      expect(alert).toContain("choices fondeadas = [1]");
+      expect(alert).toContain("COINCIDE con nuestro voto"); // ruling still equals our vote right now
+      expect(alert).not.toContain("DIVERGE");
+    });
+
+    it("gate mode wakes the agent on opposing funding even with a provisional marker", async () => {
+      chain = { period: 3, ruling: 2, tied: false, fail: null, funded: [] };
+      await run([]);
+      chain = { period: 3, ruling: 2, tied: false, fail: null, funded: [1] };
+      expect(await run(["--gate"])).toContain("dispute=217 round=0 period=3 pending-review");
+    });
+
+    it("funding of the SAME choice as the ruling is harmless: stays silent", async () => {
+      chain = { period: 3, ruling: 2, tied: false, fail: null, funded: [2] };
+      expect(await run([])).toBe("");
+      expect(readMarker().provisional).toBe(true);
+    });
+
+    it("keeps re-checking every tick while in Appeal (marker never becomes final there)", async () => {
+      chain = { period: 3, ruling: 2, tied: false, fail: null, funded: [] };
+      await run([]); await run([]); await run([]);
+      expect(readMarker().provisional).toBe(true);
+      expect(await run(["--gate"])).toBe("no-actionable-appeals");
+    });
+
+    it("`overridden` alone is NOT a trigger (it only flips after the window closes)", async () => {
+      chain = { period: 3, ruling: 2, tied: false, overridden: true, fail: null, funded: [] };
+      expect(await run([])).toBe("");
+      expect(await run(["--gate"])).toBe("no-actionable-appeals");
+    });
+
+    it("once the dispute leaves Appeal, the provisional marker is finalized and never re-checked", async () => {
+      chain = { period: 3, ruling: 2, tied: false, fail: null, funded: [] };
+      await run([]);
+      chain = { period: 4, ruling: 2, tied: false, fail: null, funded: [1] }; // Execution: too late to act
+      expect(await run([])).toBe("");
+      const m = readMarker();
+      expect(m.provisional).toBeUndefined();
+      expect(m.finalizedAt).toBeTruthy();
+      expect(m.needed).toBe(false);
+    });
+
+    it("failed funding read is alerted and retried — never treated as 'no funding'", async () => {
+      chain = { period: 3, ruling: 2, tied: false, fail: "funded" };
+      const alert = await run([]);
+      expect(alert).toContain("getFundedChoices failed");
+      expect(existsSync(markerFile())).toBe(false); // no marker: retried next tick
+    });
+
+    it("a divergent ruling still reviews even if the funding read fails (alert notes the gap)", async () => {
+      writeFileSync(join(workdir, "dossiers", "217-r0", "decision.json"), JSON.stringify({ dispute: 217, round: 0, choice: 1 }));
+      chain = { period: 3, ruling: 2, tied: false, fail: "funded" };
+      const alert = await run([]);
+      expect(alert).toContain("DIVERGE");
+      expect(alert).toContain("No se pudo leer el fondeo");
+    });
+
+    it("an agent-written (non-provisional) marker stays final", async () => {
+      writeFileSync(markerFile(), JSON.stringify({ reviewed: true, needed: true, recommendation: "no-appeal" }));
+      chain = { period: 3, ruling: 2, tied: false, fail: null, funded: [1] };
+      expect(await run([])).toBe("");
+      expect(readMarker().recommendation).toBe("no-appeal");
+    });
+  });
+});
+
+describe("helpers/funding — opposingFunding (pure)", () => {
+  it("ignores the winner's own choice and keeps every other funded choice", async () => {
+    const { opposingFunding } = await import("../helpers/funding.mjs");
+    expect(opposingFunding([], 2)).toEqual([]);
+    expect(opposingFunding([2], 2)).toEqual([]);
+    expect(opposingFunding([1], 2)).toEqual([1]);
+    expect(opposingFunding([1, 2], 2)).toEqual([1]);
+    expect(opposingFunding([1, 3], "2")).toEqual([1, 3]);
   });
 });
