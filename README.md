@@ -165,6 +165,16 @@ hermes -z "$(node bin/kleros-monitor.mjs skill generate --dispute 5 --round 0 --
 
 ---
 
+## Weekly cost report
+
+`node weekly-report.mjs` prints a cost-vs-profit summary of the last 7 days
+(agent tokens, juror earnings, gas). It is read-only on-chain and needs Hermes'
+`~/.hermes/state.db`. Token cost uses the list prices in `api-pricing.json`; edit
+that file when a model or price changes. Incremental data is cached in
+`weekly-report-state.json` (gitignored).
+
+---
+
 ## Skill generation
 
 The `skill generate` command renders the harness-specific verdict-skill prompt
