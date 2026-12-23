@@ -1,0 +1,9 @@
+{
+  "_comment": "API-equivalent USD per 1M tokens. Used by weekly-report.mjs because Hermes' own table (agent/usage_pricing.py) has no entry for claude-sonnet-5-5 (cost shows 'unknown') and has no user override. Edit here, never in /usr/local/lib/hermes-agent.",
+  "_source": "https://platform.claude.com/docs/en/about-claude/pricing",
+  "_verified": "2026-11-12",
+  "_cache_write_note": "cache_write = 5-minute cache write rate. 1-hour cache writes cost more (Sonnet 5/5.5: $4/MTok); state.db does not split the TTL, so if the 1h TTL is in use the cost is slightly understated.",
+  "_sonnet5_note": "Sonnet 5 intro price $2/$10 is now the standard price; the planned $3/$15 increase on 2026-09-01 will not occur (pricing page footnote 3).",
+  "claude-sonnet-5":   { "input": 2.00, "output": 10.00, "cache_read": 0.20, "cache_write": 2.50 },
+  "claude-sonnet-5-5": { "input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50 }
+}

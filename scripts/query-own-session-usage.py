@@ -26,17 +26,14 @@ Report this as "as of the last completed call", not total completeness.
 Cost: uses Hermes' own estimated_cost_usd (computed from an official pricing
 docs snapshot -- see cost_source/cost_status columns), never a value guessed
 by this script or by the calling agent. actual_cost_usd is not used: as of
-this writing it is always 0 in practice (not yet populated by Hermes). Any
-row whose cost_status isn't exactly "estimated" reports cost as "unknown" --
-never silently treated as free or backfilled with a guess.
+this writing it is always 0 in practice (not yet populated by Hermes).
 
-Usage (no args, reads $HERMES_SESSION_ID):
-    python3 query-own-session-usage.py
-
-Fallback: under `hermes -z` (one-shot mode, as launched by the dispatcher)
-$HERMES_SESSION_ID may be unset. In that case the session id is read from
-the JSON file pointed to by $KLEROS_AGENT_USAGE_FILE (written by Hermes via
---usage-file), looking for a `session_id` key at the top level or nested.
+When a row's cost_status isn't exactly "estimated" (Hermes has no rate for the
+model, e.g. claude-sonnet-5-5 -> status "unknown", $0), the cost is computed
+from the published list price in api-pricing.json at the repo root and printed
+in the same plain format as Hermes' own figure ("cost: $0.1317"), as it always
+was. If the model has no entry in that file either, the cost is still reported
+as "unknown" -- never silently treated as free.
 """
 import json
 import os
@@ -45,6 +42,31 @@ import sys
 from pathlib import Path
 
 STATE_DB = Path.home() / ".hermes" / "state.db"
+# Published list prices (USD per 1M tokens). Override the path with
+# $KLEROS_API_PRICING (used by the tests).
+PRICING_FILE = Path(os.environ.get("KLEROS_API_PRICING")
+                    or Path(__file__).resolve().parent.parent / "api-pricing.json")
+
+
+def load_pricing():
+    """Return {model: {input, output, cache_read, cache_write}} or {} if the
+    file is missing/unreadable (-> costs stay "unknown", never a guess)."""
+    try:
+        with open(PRICING_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if not k.startswith("_") and isinstance(v, dict)}
+
+
+def list_price_cost(rate, in_tok, out_tok, cache_r, cache_w):
+    """API-equivalent cost at list price; reasoning tokens are billed as output
+    by Anthropic and are already counted inside output_tokens."""
+    try:
+        return (in_tok * rate["input"] + out_tok * rate["output"]
+                + cache_r * rate["cache_read"] + cache_w * rate["cache_write"]) / 1e6
+    except (KeyError, TypeError):
+        return None
 
 
 def _find_session_id(obj, depth=0):
@@ -135,7 +157,18 @@ def main():
         m["cache_w"] += cache_w or 0
         m["reason"] += reason_tok or 0
         m["cost"] += cost or 0.0
-        m["known"] = m["known"] and (status == "estimated")
+        if status != "estimated":
+            m["known"] = False
+
+    # Rows Hermes could not price: fall back to the published list price.
+    pricing = load_pricing()
+    for (model, _provider), m in merged.items():
+        if m["known"]:
+            continue
+        rate = pricing.get(model)
+        cost = list_price_cost(rate, m["in"], m["out"], m["cache_r"], m["cache_w"]) if rate else None
+        if cost is not None:
+            m["cost"], m["known"] = cost, True
 
     total_tokens = total_calls = 0
     total_cost = 0.0
@@ -147,7 +180,10 @@ def main():
             cache_note += f", {m['cache_r']:,} cache-read"
         if m["cache_w"]:
             cache_note += f", {m['cache_w']:,} cache-write"
-        cost_str = f"${m['cost']:.4f}" if m["known"] else "unknown"
+        if not m["known"]:
+            cost_str = "unknown"
+        else:
+            cost_str = f"${m['cost']:.4f}"
         lines.append(
             f"{model} via {provider}: {m['in']:,} in / {m['out']:,} out / "
             f"{m['reason']:,} reasoning{cache_note} tokens ({m['calls']} call(s)) "
@@ -159,7 +195,10 @@ def main():
         all_known = all_known and m["known"]
 
     if len(merged) > 1:
-        total_str = f"${total_cost:.4f}" if all_known else "unknown (one or more models lack pricing data)"
+        if not all_known:
+            total_str = "unknown (one or more models lack pricing data)"
+        else:
+            total_str = f"${total_cost:.4f}"
         lines.append(f"TOTAL: {total_tokens:,} tokens ({total_calls} call(s)) \u2014 cost: {total_str}")
 
     print("\n".join(lines))
