@@ -13,6 +13,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { privateKeyToAccount } from "viem/accounts";
 
+const DEFAULT_HOME = () => process.env.KLEROS_JUROR_HOME || join(homedir(), ".kleros-juror");
+
 /**
  * Derive the checksummed juror address from the key file in `home`.
  *
@@ -20,7 +22,12 @@ import { privateKeyToAccount } from "viem/accounts";
  *   Defaults to KLEROS_JUROR_HOME env var, then ~/.kleros-juror.
  * @returns {`0x${string}`} Checksummed Ethereum address.
  */
-export function deriveJuror(home = process.env.KLEROS_JUROR_HOME || join(homedir(), ".kleros-juror")) {
+export function deriveJuror(home = DEFAULT_HOME()) {
+  return jurorAccount(home).address;
+}
+
+/** The juror account for the key file in `home`. Never log it: it can sign. */
+export function jurorAccount(home) {
   const raw = readFileSync(join(home, "key"), "utf8").trim();
 
   let pk;
@@ -36,7 +43,7 @@ export function deriveJuror(home = process.env.KLEROS_JUROR_HOME || join(homedir
     process.exit(1);
   }
 
-  return privateKeyToAccount(pk).address;
+  return privateKeyToAccount(pk);
 }
 
 // Standalone execution guard — prints the address when run directly.

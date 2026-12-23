@@ -113,10 +113,16 @@ describe("Gnosis entry scripts", () => {
     expect(r.stdout).not.toContain("kleros-juror");
   });
 
-  it("NETWORKS=gnosis never lets the vote executor act on Arbitrum", async () => {
-    const r = await start("phase-c-executor.mjs").done;
+  it("NETWORKS=gnosis never votes through the V2 CLI, nor with a seat that is not ours", async () => {
+    writeFileSync(join(tmp, "bin", "kleros-juror"), `#!/bin/sh\ntouch ${tmp}/v2-cli-used\n`, { mode: 0o755 });
+    writeFileSync(join(tmp, "key"), `0x${"42".repeat(32)}`);
+    writeFileSync(join(tmp, `state-gnosis-${US.slice(2, 10)}.json`), JSON.stringify({ lastBlock: 1, seen: { "5/0": [1] } }));
+    mkdirSync(join(tmp, "dossiers", "gnosis-5-r0"), { recursive: true });
+    writeFileSync(join(tmp, "dossiers", "gnosis-5-r0", "decision.json"), JSON.stringify({ dispute: 5, round: 0, choice: 1 }));
+    const r = await start("phase-c-executor.mjs", [], { PHASE_C_BROADCAST: "1" }).done;
     expect(r.code).toBe(1);
-    expect(r.stderr).toContain("voting is not supported on gnosis yet");
+    expect(r.stderr).toMatch(/draw 5\/0: ERROR vote 1 belongs to .*, not to our key/);
+    expect(existsSync(join(tmp, "v2-cli-used"))).toBe(false);
   });
 
   it("a stopped monitor releases its lock, so the next tick is not skipped", async () => {

@@ -94,7 +94,7 @@ switch (subcommand) {
 
   case "vote-executor": {
     const { main } = await import("../phase-c-executor.mjs");
-    main(rest);
+    await main(rest);
     break;
   }
 

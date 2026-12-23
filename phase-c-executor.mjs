@@ -51,6 +51,7 @@ import { fileURLToPath } from "node:url";
 
 import { WORKDIR, KLEROS_JUROR_HOME, NETWORK, NETWORKS } from "./config.mjs";
 import { dossierDir } from "./helpers/dossier-status.mjs";
+import * as v1 from "./helpers/v1-voting.mjs";
 import { fanOut } from "./lib/networks.mjs";
 import { loadState, STATE_FILE } from "./helpers/state.mjs";
 
@@ -160,7 +161,19 @@ function klerosReveal(dispute, round, votes, choice) {
   return { broadcast: true, json: JSON.parse(out) };
 }
 
-function processDraw(key, onchainVotes, closed) {
+// kleros-juror only knows Kleros V2 on Arbitrum; the other networks run V1.
+const voter = NETWORK === "arbitrum"
+  ? { status: klerosStatus, commit: klerosCommit, reveal: klerosReveal }
+  : {
+    status: (dispute, round, votes) => v1.status(dispute, round, votes.split(",")),
+    commit: (dispute, round, votes, choice) => v1.commit(dispute, round, votes.split(","), choice, { broadcast: BROADCAST }),
+    reveal: (dispute, round, votes) => v1.reveal(dispute, round, votes.split(","), {
+      broadcast: BROADCAST,
+      justification: readFileSync(`${dossierDir(WORKDIR, dispute, round)}/verdict.md`, "utf8"),
+    }),
+  };
+
+async function processDraw(key, onchainVotes, closed) {
   const [dispute, round] = key.split("/");
   const votes = onchainVotes.join(",");
   const v = readDecision(dispute, round);
@@ -168,7 +181,7 @@ function processDraw(key, onchainVotes, closed) {
     log(`draw ${key}: no decision.json yet (Fase B pending) — skip`);
     return;
   }
-  const status = klerosStatus(dispute, round, votes);
+  const status = await voter.status(dispute, round, votes);
   if (status.parseError) throw new Error(`status error ${status.parseError}`);
   const period = status.period;
   if (period === "execution") {
@@ -204,21 +217,18 @@ function processDraw(key, onchainVotes, closed) {
 
   if (period === "commit" && (actionReq === "commit" || actionReq === "commit_or_reveal")) {
     log(`draw ${key}: COMMIT choice=${v.choice} broadcast=${BROADCAST}`);
-    const r = klerosCommit(dispute, round, votes, v.choice);
-    log(`draw ${key}: commit result ${JSON.stringify(r.json || r.simJson).slice(0, 200)}`);
+    const r = await voter.commit(dispute, round, votes, v.choice);
+    log(`draw ${key}: commit result ${JSON.stringify(r.json || r.simJson || r).slice(0, 200)}`);
   } else if (period === "vote" && actionReq === "reveal") {
     log(`draw ${key}: REVEAL choice=${v.choice} broadcast=${BROADCAST}`);
-    const r = klerosReveal(dispute, round, votes, v.choice);
-    log(`draw ${key}: reveal result ${JSON.stringify(r.json || r.simJson).slice(0, 200)}`);
+    const r = await voter.reveal(dispute, round, votes, v.choice);
+    log(`draw ${key}: reveal result ${JSON.stringify(r.json || r.simJson || r).slice(0, 200)}`);
   } else {
     log(`draw ${key}: period=${period} actionReq=${actionReq} — wait`);
   }
 }
 
-export function main(argv = process.argv.slice(2)) {
-  // kleros-juror only knows Arbitrum: on another network it would act on the
-  // unrelated dispute that has the same ID there.
-  if (NETWORK !== "arbitrum") throw new Error(`voting is not supported on ${NETWORK} yet`);
+export async function main(argv = process.argv.slice(2)) {
   const st = loadState();
   if (!st || !st.seen || Object.keys(st.seen).length === 0) {
     // Silent: nothing to do, don't notify (watchdog pattern).
@@ -231,7 +241,7 @@ export function main(argv = process.argv.slice(2)) {
   let failed = 0;
   for (const key of open) {
     try {
-      processDraw(key, st.seen[key], closed);
+      await processDraw(key, st.seen[key], closed);
     } catch (e) {
       // One failing draw must not cost us the votes of the others.
       // stderr plus the exit code is what the scheduler reports to the operator.
@@ -245,11 +255,15 @@ export function main(argv = process.argv.slice(2)) {
   log(`tick: ${keys.length} draws, ${keys.length - open.length} already closed, ${failed} failed, ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
 }
 
+// Longer than the slowest single V2 draw (status 60s, simulate 90s, broadcast
+// 90s), short enough for two more ticks in a 10-minute vote period.
+const TICK_TIMEOUT_MS = 250_000;
+
 // Standalone execution guard — runs when invoked directly via `node phase-c-executor.mjs`.
 if (import.meta.url === new URL(process.argv[1], "file://").href) {
   try {
     const args = process.argv.slice(2);
-    if (!(await fanOut(fileURLToPath(import.meta.url), args, NETWORKS))) main(args);
+    if (!(await fanOut(fileURLToPath(import.meta.url), args, NETWORKS, { timeoutMs: TICK_TIMEOUT_MS }))) await main(args);
   } catch (e) {
     log(`ERROR ${e.message || e}`);
     console.error(`ERROR ${e.message || e}`);
