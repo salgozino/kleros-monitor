@@ -40,11 +40,12 @@
 //
 // Requires kleros-juror >= 0.1.0 — the minimum version that supports --home.
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { basename, dirname, join } from "node:path";
 
 import { WORKDIR, KLEROS_JUROR_HOME } from "./config.mjs";
-import { loadState } from "./helpers/state.mjs";
+import { loadState, STATE_FILE } from "./helpers/state.mjs";
 
 // --home flag: routes kleros-juror to the operator's key directory.
 // Required since kleros-juror >= 0.1.0.
@@ -65,6 +66,26 @@ function log(msg) {
     mkdirSync(`${WORKDIR}/logs`, { recursive: true });
     writeFileSync(`${WORKDIR}/logs/phase-c.log`, line + "\n", { flag: "a" });
   } catch {}
+}
+
+// Draws whose dispute reached execution, the terminal period. Nothing can
+// change for them, so they are never queried again: one status call per known
+// draw made a tick take over 3 minutes with 107 draws, longer than some vote
+// periods leave to reveal. Kept apart from the monitor state file, which only
+// the monitor writes.
+const CLOSED_FILE = join(dirname(STATE_FILE), basename(STATE_FILE).replace(/^state-/, "closed-"));
+
+function loadClosed() {
+  try {
+    const keys = JSON.parse(readFileSync(CLOSED_FILE, "utf8"));
+    return new Set(Array.isArray(keys) ? keys : []);
+  } catch { return new Set(); }
+}
+
+function saveClosed(closed) {
+  const tmp = CLOSED_FILE + ".tmp";
+  writeFileSync(tmp, JSON.stringify([...closed]));
+  renameSync(tmp, CLOSED_FILE);
 }
 
 // Reads dossiers/D-R/decision.json -> { dispute, round, choice }. Votes are
@@ -132,69 +153,86 @@ function klerosReveal(dispute, round, votes, choice) {
   return { broadcast: true, json: JSON.parse(out) };
 }
 
+function processDraw(key, onchainVotes, closed) {
+  const [dispute, round] = key.split("/");
+  const votes = onchainVotes.join(",");
+  const v = readDecision(dispute, round);
+  if (!v) {
+    log(`draw ${key}: no decision.json yet (Fase B pending) — skip`);
+    return;
+  }
+  const status = klerosStatus(dispute, round, votes);
+  if (status.parseError) { log(`draw ${key}: status error ${status.parseError}`); return; }
+  const period = status.period;
+  if (period === "execution") {
+    closed.add(key);
+    saveClosed(closed);
+    log(`draw ${key}: period=execution — closed, not queried again`);
+    return;
+  }
+  const actionReq = status.actionRequired;
+
+  // Vote-safety guard: cross-validate CHOICE against the dossier's actual
+  // ruling range before any on-chain call. Fail-closed on all failure modes.
+  // NOTE: this used to ALSO cross-check VOTES (monitor state vs. whatever
+  // the LLM declared in verdict.md's VOTES line) — that check is gone on
+  // purpose, not by oversight: decision.json never carries a votes field at
+  // all anymore, so there is no second, possibly-wrong source left to
+  // disagree with `votes` above. CHOICE range is a fully separate risk (the
+  // LLM picking a ruling id that doesn't exist for this dispute) and stays
+  // guarded exactly as before.
+  if (onchainVotes.length === 0) {
+    const reason = "empty on-chain vote set";
+    console.log(`🛑 HALT dispute ${dispute} r${round}: ${reason}. NO on-chain action taken. Operator: verify dossier/state then re-run.`);
+    log(`draw ${key}: HALT — ${reason}`);
+    return;
+  }
+  const answers = readTemplateAnswers(dispute, round);
+  if (answers === null) {
+    const reason = "ruling range unavailable";
+    console.log(`🛑 HALT dispute ${dispute} r${round}: ${reason}. NO on-chain action taken. Operator: verify dossier then re-run.`);
+    log(`draw ${key}: HALT — ${reason}`);
+    return;
+  }
+  if (v.choice < 0 || v.choice > answers.length) {
+    const reason = `CHOICE out of range [0..${answers.length}]`;
+    console.log(`🛑 HALT dispute ${dispute} r${round}: ${reason}. actual(decision.json)=${v.choice}. NO on-chain action taken. Operator: verify decision.json then re-run.`);
+    log(`draw ${key}: HALT — ${reason} actual=${v.choice}`);
+    return;
+  }
+
+  if (period === "commit" && (actionReq === "commit" || actionReq === "commit_or_reveal")) {
+    log(`draw ${key}: COMMIT choice=${v.choice} broadcast=${BROADCAST}`);
+    const r = klerosCommit(dispute, round, votes, v.choice);
+    log(`draw ${key}: commit result ${JSON.stringify(r.json || r.simJson).slice(0, 200)}`);
+    // Print to stdout ONLY when an on-chain action was taken (notify user).
+    console.log(`✅ COMMITTED dispute ${dispute} r${round} choice ${v.choice} (broadcast=${BROADCAST})`);
+  } else if (period === "vote" && actionReq === "reveal") {
+    log(`draw ${key}: REVEAL choice=${v.choice} broadcast=${BROADCAST}`);
+    const r = klerosReveal(dispute, round, votes, v.choice);
+    log(`draw ${key}: reveal result ${JSON.stringify(r.json || r.simJson).slice(0, 200)}`);
+    // Print to stdout ONLY when an on-chain action was taken (notify user).
+    console.log(`✅ REVEALED dispute ${dispute} r${round} choice ${v.choice} (broadcast=${BROADCAST})`);
+  } else {
+    log(`draw ${key}: period=${period} actionReq=${actionReq} — wait`);
+  }
+}
+
 export function main(argv = process.argv.slice(2)) {
   const st = loadState();
   if (!st || !st.seen || Object.keys(st.seen).length === 0) {
     // Silent: nothing to do, don't notify (watchdog pattern).
     return;
   }
+  const closed = loadClosed();
   for (const key of Object.keys(st.seen)) {
-    const [dispute, round] = key.split("/");
-    const onchainVotes = st.seen[key];
-    const votes = onchainVotes.join(",");
-    const v = readDecision(dispute, round);
-    if (!v) {
-      log(`draw ${key}: no decision.json yet (Fase B pending) — skip`);
-      continue;
-    }
-    const status = klerosStatus(dispute, round, votes);
-    if (status.parseError) { log(`draw ${key}: status error ${status.parseError}`); continue; }
-    const period = status.period;
-    const actionReq = status.actionRequired;
-
-    // Vote-safety guard: cross-validate CHOICE against the dossier's actual
-    // ruling range before any on-chain call. Fail-closed on all failure modes.
-    // NOTE: this used to ALSO cross-check VOTES (monitor state vs. whatever
-    // the LLM declared in verdict.md's VOTES line) — that check is gone on
-    // purpose, not by oversight: decision.json never carries a votes field at
-    // all anymore, so there is no second, possibly-wrong source left to
-    // disagree with `votes` above. CHOICE range is a fully separate risk (the
-    // LLM picking a ruling id that doesn't exist for this dispute) and stays
-    // guarded exactly as before.
-    if (onchainVotes.length === 0) {
-      const reason = "empty on-chain vote set";
-      console.log(`🛑 HALT dispute ${dispute} r${round}: ${reason}. NO on-chain action taken. Operator: verify dossier/state then re-run.`);
-      log(`draw ${key}: HALT — ${reason}`);
-      continue;
-    }
-    const answers = readTemplateAnswers(dispute, round);
-    if (answers === null) {
-      const reason = "ruling range unavailable";
-      console.log(`🛑 HALT dispute ${dispute} r${round}: ${reason}. NO on-chain action taken. Operator: verify dossier then re-run.`);
-      log(`draw ${key}: HALT — ${reason}`);
-      continue;
-    }
-    if (v.choice < 0 || v.choice > answers.length) {
-      const reason = `CHOICE out of range [0..${answers.length}]`;
-      console.log(`🛑 HALT dispute ${dispute} r${round}: ${reason}. actual(decision.json)=${v.choice}. NO on-chain action taken. Operator: verify decision.json then re-run.`);
-      log(`draw ${key}: HALT — ${reason} actual=${v.choice}`);
-      continue;
-    }
-
-    if (period === "commit" && (actionReq === "commit" || actionReq === "commit_or_reveal")) {
-      log(`draw ${key}: COMMIT choice=${v.choice} broadcast=${BROADCAST}`);
-      const r = klerosCommit(dispute, round, votes, v.choice);
-      log(`draw ${key}: commit result ${JSON.stringify(r.json || r.simJson).slice(0, 200)}`);
-      // Print to stdout ONLY when an on-chain action was taken (notify user).
-      console.log(`✅ COMMITTED dispute ${dispute} r${round} choice ${v.choice} (broadcast=${BROADCAST})`);
-    } else if (period === "vote" && actionReq === "reveal") {
-      log(`draw ${key}: REVEAL choice=${v.choice} broadcast=${BROADCAST}`);
-      const r = klerosReveal(dispute, round, votes, v.choice);
-      log(`draw ${key}: reveal result ${JSON.stringify(r.json || r.simJson).slice(0, 200)}`);
-      // Print to stdout ONLY when an on-chain action was taken (notify user).
-      console.log(`✅ REVEALED dispute ${dispute} r${round} choice ${v.choice} (broadcast=${BROADCAST})`);
-    } else {
-      log(`draw ${key}: period=${period} actionReq=${actionReq} — wait`);
+    if (closed.has(key)) continue;
+    try {
+      processDraw(key, st.seen[key], closed);
+    } catch (e) {
+      // One failing draw must not cost us the votes of the others.
+      log(`draw ${key}: ERROR ${e.message || e}`);
+      process.exitCode = 1;
     }
   }
 }
