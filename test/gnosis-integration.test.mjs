@@ -17,7 +17,7 @@ const word = (n) => BigInt(n).toString(16).padStart(64, "0");
 const selector = (sig) => toFunctionSelector(`function ${sig}`);
 const lock = `/tmp/kleros-draw-monitor-gnosis-${US.slice(2, 10)}.lock`;
 
-let tmp, server, url, hang, files, rpcTargets, period;
+let tmp, server, url, hang, files, rpcTargets, period, courts;
 
 function rpcResult(method, params) {
   if (method === "eth_blockNumber") return "0x3e8";
@@ -37,6 +37,8 @@ function rpcResult(method, params) {
       const id = Number(BigInt("0x" + data.slice(-64)));
       return encodeAbiParameters(parseAbiParameters("address, bytes32, uint256, bool"), [id === 1 ? OTHER : US, `0x${word(0)}`, 0n, false]);
     }
+    case selector("getJuror(address)"):
+      return encodeAbiParameters(parseAbiParameters("uint96[]"), [courts]);
     default: throw new Error(`unexpected call ${data.slice(0, 10)}`);
   }
 }
@@ -45,6 +47,7 @@ beforeEach(async () => {
   tmp = mkdtempSync(join(tmpdir(), "gnosis-int-"));
   hang = false;
   period = 1;
+  courts = [];
   rpcTargets = new Set();
   files = {
     [META]: JSON.stringify({ question: "Who?", fileURI: `/ipfs/${POLICY}/rules.txt`, rulingOptions: { type: "single-select", titles: ["Buyer", "Seller"] } }),
@@ -107,7 +110,7 @@ describe("Gnosis entry scripts", () => {
     const r = await start("monitor.mjs").done;
     expect(r).toMatchObject({ code: 0, stderr: "" });
     expect([...rpcTargets]).toEqual([LIQUID]);
-    expect(JSON.parse(readFileSync(join(tmp, `state-gnosis-${US.slice(2, 10)}.json`), "utf8"))).toEqual({ lastBlock: 1000, seen: { "5/0": [0, 2] } });
+    expect(JSON.parse(readFileSync(join(tmp, `state-gnosis-${US.slice(2, 10)}.json`), "utf8"))).toEqual({ lastBlock: 1000, seen: { "5/0": [0, 2] }, staked: false });
     expect(r.stdout).toContain("KLEROS COURT V1 · GNOSIS");
     expect(r.stdout).toContain("https://gnosisscan.io/tx/0xdraw");
     expect(r.stdout).not.toContain("kleros-juror");
@@ -124,6 +127,16 @@ describe("Gnosis entry scripts", () => {
     expect(r.stderr).toMatch(/draw 5\/0: ERROR vote 1 belongs to .*, not to our key/);
     expect(existsSync(join(tmp, "v2-cli-used"))).toBe(false);
   });
+
+  it("tells the operator once when we lose our stake", async () => {
+    const tick = async () => (await start("monitor.mjs", ["--dispatch"], { AGENT_BIN: "true" }).done).stdout;
+    expect(await tick()).not.toContain("STAKE");
+    courts = [21n];
+    expect(await tick()).not.toContain("STAKE");
+    courts = [];
+    expect(await tick()).toContain("⚠️ KLEROS COURT V1 · GNOSIS: NOS QUEDAMOS SIN STAKE");
+    expect(await tick()).not.toContain("STAKE");
+  }, 15_000);
 
   it("a stopped monitor releases its lock, so the next tick is not skipped", async () => {
     hang = true;

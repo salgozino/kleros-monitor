@@ -81,14 +81,6 @@ describe("dispatcher on Gnosis", () => {
   });
 });
 
-describe("scripts that only support Arbitrum", () => {
-  it.each(["phase-d-appeal-review.mjs"])("%s refuses to run on Gnosis", async (file) => {
-    vi.stubEnv("KLEROS_NETWORK", "gnosis");
-    const { main } = await import(`../${file}`);
-    await expect((async () => main([]))()).rejects.toThrow(/not supported on gnosis yet/);
-  });
-});
-
 describe("runPerNetwork", () => {
   const script = (body) => { const p = join(tmp, "child.mjs"); writeFileSync(p, body); return p; };
 

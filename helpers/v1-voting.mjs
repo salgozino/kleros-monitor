@@ -6,8 +6,9 @@
 // lost or edited file can never prevent a reveal.
 
 import { readFileSync } from "node:fs";
-import { createPublicClient, createWalletClient, encodePacked, fallback, http, keccak256, parseAbi, zeroHash } from "viem";
+import { createPublicClient, createWalletClient, encodePacked, fallback, http, keccak256, zeroHash } from "viem";
 import { gnosis } from "viem/chains";
+import ABI from "../abis/kleros-liquid.mjs";
 import { jurorAccount } from "../address.mjs";
 import { CORE, KLEROS_JUROR_HOME, RPC_URLS } from "../config.mjs";
 import { PERIOD_NAMES } from "../constants.mjs";
@@ -15,13 +16,6 @@ import { PERIOD_NAMES } from "../constants.mjs";
 const JUSTIFICATION_URL = "https://kleros-api.netlify.app/.netlify/functions/put-justification";
 const RECEIPT_TIMEOUT_MS = 60_000;
 const MAX_CHOICES = 1000n; // far above any ballot we vote; keeps the reveal search short
-const ABI = parseAbi([
-  "function disputes(uint256) view returns (uint96 subcourtID, address arbitrated, uint256 numberOfChoices, uint8 period, uint256 lastPeriodChange, uint256 drawsInRound, uint256 commitsInRound, bool ruled)",
-  "function getDispute(uint256) view returns (uint256[] votesLengths, uint256[], uint256[], uint256[], uint256[], uint256[])",
-  "function getVote(uint256, uint256, uint256) view returns (address account, bytes32 commit, uint256 choice, bool voted)",
-  "function castCommit(uint256 disputeID, uint256[] voteIDs, bytes32 commit)",
-  "function castVote(uint256 disputeID, uint256[] voteIDs, uint256 choice, uint256 salt)",
-]);
 
 const transport = fallback(RPC_URLS.map((url) => http(url, { timeout: 15_000 })));
 const client = createPublicClient({ chain: gnosis, transport });

@@ -16,6 +16,7 @@ import { keccak256, stringToHex } from "viem";
 export const TOPIC_DRAW = keccak256(stringToHex("Draw(address,uint256,uint256,uint256)")); // draw event topic
 
 // ----- display constants -----
+export const COURT_LABELS = { arbitrum: "KLEROS COURT V2", gnosis: "KLEROS COURT V1 · GNOSIS" };
 export const PERIOD_NAMES = ["evidence", "commit", "vote", "appeal", "execution"];
 
 // ----- block timing -----

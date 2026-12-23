@@ -18,13 +18,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { CORE, WORKDIR, NETWORK, NETWORKS, EVIDENCE_CHAIN, loadConfig } from "./config.mjs";
-import { TOPIC_DRAW, PERIOD_NAMES, INIT_LOOKBACK_BLOCKS } from "./constants.mjs";
+import { TOPIC_DRAW, PERIOD_NAMES, COURT_LABELS, INIT_LOOKBACK_BLOCKS } from "./constants.mjs";
 import { deriveJuror } from "./address.mjs";
 import { rpcWithRetry } from "./helpers/rpc.mjs";
 import { loadState, saveState, acquireLock, releaseLock } from "./helpers/state.mjs";
 import { hex } from "./helpers/utils.mjs";
 import { getDisputeHeader } from "./helpers/dispute.mjs";
-import { getOurVoteIDs } from "./helpers/our-votes.mjs";
+import { getOurVoteIDs, isStaked } from "./helpers/our-votes.mjs";
 import { dossierDir, dossierBuilt, pendingWork } from "./helpers/dossier-status.mjs";
 import { reconcile } from "./lib/dispatcher.mjs";
 import { fanOut } from "./lib/networks.mjs";
@@ -34,10 +34,8 @@ const execFile = promisify(execFileCb);
 // ---------------------------------------------------------------- config ---
 // KLEROS_JUROR_ADDRESS exists ONLY for testing (simulate another juror).
 const juror = (process.env.KLEROS_JUROR_ADDRESS ?? deriveJuror()).toLowerCase();
-const [COURT_LABEL, EXPLORER] = {
-  arbitrum: ["KLEROS COURT V2", "https://arbiscan.io"],
-  gnosis: ["KLEROS COURT V1 · GNOSIS", "https://gnosisscan.io"],
-}[NETWORK];
+const COURT_LABEL = COURT_LABELS[NETWORK];
+const EXPLORER = { arbitrum: "https://arbiscan.io", gnosis: "https://gnosisscan.io" }[NETWORK];
 const initLookback = Number(process.env.INIT_LOOKBACK_BLOCKS || INIT_LOOKBACK_BLOCKS[NETWORK]);
 
 // ------------------------------------------------------------- getLogs -----
@@ -254,10 +252,23 @@ export async function main(argv = process.argv.slice(2)) {
     g.enrich = await enrichViaAgentkit(g.disputeID);
   }
 
+  // KlerosLiquid removes every stake of a juror that misses a vote or can no
+  // longer cover it, and nothing else would tell us that we stopped being drawn.
+  let stakeLost = false;
+  if (NETWORK !== "arbitrum") {
+    try {
+      const staked = await isStaked(juror);
+      stakeLost = Boolean(state.staked) && !staked;
+      state.staked = staked;
+    } catch { /* transient RPC failure: compare again next tick */ }
+  }
+
   // Persist state BEFORE printing (crash-safety: prefer re-alert over losing one).
   for (const g of groups) state.seen[`${g.disputeID}/${g.roundID}`] = g.voteIDs;
   state.lastBlock = head;
   saveState(state);
+
+  if (stakeLost && !gateMode) console.log(`⚠️ ${COURT_LABEL}: NOS QUEDAMOS SIN STAKE en todas las cortes. No nos van a sortear hasta volver a stakear.`);
 
   if (fresh.length === 0) {
     // Silent success: nothing new. (Watchdog convention.)

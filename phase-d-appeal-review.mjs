@@ -48,15 +48,21 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 import { fileURLToPath } from "node:url";
 import { WORKDIR, NETWORK, NETWORKS } from "./config.mjs";
-import { PERIOD_NAMES } from "./constants.mjs";
+import { PERIOD_NAMES, COURT_LABELS } from "./constants.mjs";
 import { loadState } from "./helpers/state.mjs";
 import { getDisputeHeader } from "./helpers/dispute.mjs";
-import { getCurrentRuling } from "./helpers/ruling.mjs";
-import { getFundedChoices, opposingFunding } from "./helpers/funding.mjs";
-import { getAllVotesWithJustifications } from "./helpers/votes.mjs";
+import * as ruling from "./helpers/ruling.mjs";
+import * as funding from "./helpers/funding.mjs";
+import * as votes from "./helpers/votes.mjs";
+import * as v1 from "./helpers/v1-appeal.mjs";
 import { deriveJuror } from "./address.mjs";
 import { dossierDir as dossierPath } from "./helpers/dossier-status.mjs";
 import { fanOut } from "./lib/networks.mjs";
+
+const { getCurrentRuling, getFundedChoices, getAllVotesWithJustifications } = NETWORK === "arbitrum"
+  ? { ...ruling, ...funding, ...votes }
+  : v1;
+const { opposingFunding } = funding;
 
 // KLEROS_JUROR_ADDRESS exists ONLY for testing (simulate another juror) —
 // same convention as monitor.mjs.
@@ -174,15 +180,21 @@ async function classify(draw) {
   } catch (e) {
     fundingError = `getFundedChoices failed: ${e.message || e}`;
   }
+  // Retrying cannot help here: ask for one review instead, by hand.
+  const fundingUnknown = funded === null;
+  if (fundingUnknown) {
+    funded = [];
+    fundingError = "el contrato que creó la disputa no permite consultarlo: revisalo a mano";
+  }
   const opposing = opposingFunding(funded, ruling.ruling);
   const fundingAlert = opposing.length > 0;
   const divergent = needsReview(decision.choice, ruling);
   // Cannot tell whether someone funded another choice AND nothing else already
   // calls for a review: do not pretend it is clean. Alert + retry, no marker.
-  if (fundingError && !divergent) {
+  if (fundingError && !divergent && !fundingUnknown) {
     return { disputeID, roundID, dispute, decision, ruling, error: fundingError };
   }
-  const reviewNeeded = divergent || fundingAlert;
+  const reviewNeeded = divergent || fundingAlert || fundingUnknown;
 
   // Fetch every OTHER juror's full public justification so the agent that
   // writes appeal-review.json is never reasoning from our own verdict.md
@@ -273,7 +285,7 @@ function writeSkippedMarker(disputeID, roundID, reason) {
 
 function renderWorkerAlert(pending) {
   const lines = [];
-  lines.push("🔎 REVISIÓN POST-RULING (posible apelación) — Kleros Court V2 🔎");
+  lines.push("🔎 REVISIÓN POST-RULING (posible apelación) — " + COURT_LABELS[NETWORK] + " 🔎");
   lines.push("");
   for (const p of pending.sort((a, b) => Number(a.disputeID) - Number(b.disputeID))) {
     lines.push(`━━━ Disputa ${p.disputeID} · Ronda ${p.roundID} ━━━`);
@@ -374,8 +386,6 @@ function renderGateView(pending) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
-  // The rulings and funding helpers only read Kleros v2 contracts.
-  if (NETWORK !== "arbitrum") throw new Error(`appeal review is not supported on ${NETWORK} yet`);
   const gateMode = argv.includes("--gate");
 
   const draws = knownDraws();

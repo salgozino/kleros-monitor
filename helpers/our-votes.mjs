@@ -4,15 +4,11 @@
 // part of a round's draws. V2 keeps the drawn jurors of a round as a list; V1
 // stores one record per vote. Read-only.
 
-import { encodeFunctionData, decodeFunctionResult, parseAbi } from "viem";
+import { encodeFunctionData, decodeFunctionResult } from "viem";
 import { CORE, NETWORK } from "../config.mjs";
+import LIQUID_ABI from "../abis/kleros-liquid.mjs";
 import ROUND_ABI from "../abis/round.mjs";
 import { rpcWithRetry } from "./rpc.mjs";
-
-const V1_ABI = parseAbi([
-  "function getDispute(uint256) view returns (uint256[] votesLengths, uint256[], uint256[], uint256[], uint256[], uint256[])",
-  "function getVote(uint256, uint256, uint256) view returns (address account, bytes32 commit, uint256 choice, bool voted)",
-]);
 
 async function read(abi, functionName, args) {
   const data = encodeFunctionData({ abi, functionName, args });
@@ -24,12 +20,17 @@ async function drawnJurors(disputeID, round) {
   if (NETWORK === "arbitrum") {
     return (await read(ROUND_ABI, "getRoundInfo", [BigInt(disputeID), BigInt(round)])).drawnJurors || [];
   }
-  const [votesLengths] = await read(V1_ABI, "getDispute", [BigInt(disputeID)]);
+  const [votesLengths] = await read(LIQUID_ABI, "getDispute", [BigInt(disputeID)]);
   const votes = [];
   for (let id = 0n; id < votesLengths[round]; id++) {
-    votes.push(read(V1_ABI, "getVote", [BigInt(disputeID), BigInt(round), id]));
+    votes.push(read(LIQUID_ABI, "getVote", [BigInt(disputeID), BigInt(round), id]));
   }
   return (await Promise.all(votes)).map(([account]) => account);
+}
+
+/** V1 only: whether `juror` has stake in any court. */
+export async function isStaked(juror) {
+  return (await read(LIQUID_ABI, "getJuror", [juror])).length > 0;
 }
 
 /** Vote IDs of `juror` in one round, ascending. */
