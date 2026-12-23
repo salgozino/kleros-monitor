@@ -62,9 +62,9 @@ import { CORE } from "./config.mjs";
 const BROADCAST = process.env.PHASE_C_BROADCAST === "1";
 
 function log(msg) {
-  // Write ONLY to the log file, never stdout — the cron scheduler delivers
-  // stdout to Telegram, so any console.log becomes noise on every tick.
-  // Silent ticks (no draws) must produce zero stdout.
+  // Write ONLY to the log file, never stdout: the cron scheduler delivers
+  // stdout to Telegram, and the operator wants to hear about errors only.
+  // Commits and reveals are recorded here; failures also go to stderr.
   const line = `${new Date().toISOString()} ${msg}`;
   try {
     mkdirSync(`${WORKDIR}/logs`, { recursive: true });
@@ -187,36 +187,26 @@ function processDraw(key, onchainVotes, closed) {
   // guarded exactly as before.
   if (onchainVotes.length === 0) {
     const reason = "empty on-chain vote set";
-    console.log(`🛑 HALT dispute ${dispute} r${round}: ${reason}. NO on-chain action taken. Operator: verify dossier/state then re-run.`);
-    log(`draw ${key}: HALT — ${reason}`);
-    return;
+    throw new Error(`HALT — ${reason}. NO on-chain action taken. Operator: verify dossier/state then re-run.`);
   }
   const answers = readTemplateAnswers(dispute, round);
   if (answers === null) {
     const reason = "ruling range unavailable";
-    console.log(`🛑 HALT dispute ${dispute} r${round}: ${reason}. NO on-chain action taken. Operator: verify dossier then re-run.`);
-    log(`draw ${key}: HALT — ${reason}`);
-    return;
+    throw new Error(`HALT — ${reason}. NO on-chain action taken. Operator: verify dossier then re-run.`);
   }
   if (v.choice < 0 || v.choice > answers.length) {
     const reason = `CHOICE out of range [0..${answers.length}]`;
-    console.log(`🛑 HALT dispute ${dispute} r${round}: ${reason}. actual(decision.json)=${v.choice}. NO on-chain action taken. Operator: verify decision.json then re-run.`);
-    log(`draw ${key}: HALT — ${reason} actual=${v.choice}`);
-    return;
+    throw new Error(`HALT — ${reason}. actual(decision.json)=${v.choice}. NO on-chain action taken. Operator: verify decision.json then re-run.`);
   }
 
   if (period === "commit" && (actionReq === "commit" || actionReq === "commit_or_reveal")) {
     log(`draw ${key}: COMMIT choice=${v.choice} broadcast=${BROADCAST}`);
     const r = klerosCommit(dispute, round, votes, v.choice);
     log(`draw ${key}: commit result ${JSON.stringify(r.json || r.simJson).slice(0, 200)}`);
-    // Print to stdout ONLY when an on-chain action was taken (notify user).
-    console.log(`✅ COMMITTED dispute ${dispute} r${round} choice ${v.choice} (broadcast=${BROADCAST})`);
   } else if (period === "vote" && actionReq === "reveal") {
     log(`draw ${key}: REVEAL choice=${v.choice} broadcast=${BROADCAST}`);
     const r = klerosReveal(dispute, round, votes, v.choice);
     log(`draw ${key}: reveal result ${JSON.stringify(r.json || r.simJson).slice(0, 200)}`);
-    // Print to stdout ONLY when an on-chain action was taken (notify user).
-    console.log(`✅ REVEALED dispute ${dispute} r${round} choice ${v.choice} (broadcast=${BROADCAST})`);
   } else {
     log(`draw ${key}: period=${period} actionReq=${actionReq} — wait`);
   }

@@ -140,6 +140,32 @@ describe("phase-c-executor — finished disputes", () => {
     expect(console.error).not.toHaveBeenCalled();
   });
 
+  it("commits and reveals without notifying: only errors reach the operator", async () => {
+    addDraw(5, "commit", "commit");
+    addDraw(6, "vote", "reveal");
+    await tick();
+    expect(calls).toEqual(["status 5", "commit 5", "status 6", "reveal 6"]);
+    expect(logLines().some((l) => l.includes("draw 5/0: COMMIT choice=1"))).toBe(true);
+    expect(logLines().some((l) => l.includes("draw 6/0: REVEAL choice=1"))).toBe(true);
+    expect(console.log).not.toHaveBeenCalled();
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it("reports a halted vote as an error and takes no on-chain action", async () => {
+    addDraw(5, "commit", "commit");
+    writeFileSync(join(workdir, "dossiers", "5-r0", "template.json"), JSON.stringify({ answers: [] }));
+    const before = process.exitCode;
+    try {
+      await tick();
+      expect(calls).toEqual(["status 5"]);
+      expect(process.exitCode).toBe(1);
+      expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/5\/0.*HALT.*ruling range unavailable/));
+      expect(console.log).not.toHaveBeenCalled();
+    } finally {
+      process.exitCode = before;
+    }
+  });
+
   it("writes no closed file while nothing has finished", async () => {
     addDraw(6, "evidence");
     await tick();
