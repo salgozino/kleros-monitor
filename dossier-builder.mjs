@@ -17,7 +17,7 @@
 // Everything here is mechanical: no reasoning, no token cost. The 1-hour
 // script timeout of Hermes cron covers even huge PDFs comfortably.
 
-import { mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { statSync as fsStatSync } from "node:fs";
 
@@ -147,6 +147,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (!disputeID) { console.error("usage: dossier-builder.mjs <disputeID> [round]"); process.exit(1); }
 
   const dir = dossierDir(WORKDIR, disputeID, roundArg ?? 0);
+  rmSync(`${dir}/manifest.json`, { force: true }); // no manifest = not downloaded
   mkdirSync(`${dir}/evidence`, { recursive: true });
   mkdirSync(`${dir}/chunks`, { recursive: true });
 
@@ -161,20 +162,16 @@ export async function main(argv = process.argv.slice(2)) {
   // evidence submissions + their IPFS CIDs for a dispute correctly across
   // resolvers. The previous hand-rolled event scraping matched no events on
   // this resolver and always returned zero evidence files.
-  let evItems = [];
-  try {
-    let cursor = null;
-    do {
-      const args = ["evidence", "list", "--chain", EVIDENCE_CHAIN, "--dispute", String(disputeID), "--format", "json", "--limit", "100"];
-      if (cursor) args.push("--cursor", cursor);
-      const out = execFileSync("kleros", args, { maxBuffer: 64 * 1024 * 1024, timeout: 120_000 }).toString();
-      const parsed = JSON.parse(out);
-      evItems = evItems.concat(parsed.items || []);
-      cursor = parsed.hasMore ? parsed.nextCursor : null;
-    } while (cursor);
-  } catch (e) {
-    manifest.warnings.push(`kleros evidence list failed: ${String(e.message || e).slice(0, 160)}`);
-  }
+  // A failed query must stop here: it is not the same as "no evidence".
+  const evItems = [];
+  let cursor = null;
+  do {
+    const args = ["evidence", "list", "--chain", EVIDENCE_CHAIN, "--dispute", String(disputeID), "--format", "json", "--limit", "100"];
+    if (cursor) args.push("--cursor", cursor);
+    const page = JSON.parse(execFileSync("kleros", args, { maxBuffer: 64 * 1024 * 1024, timeout: 120_000 }).toString());
+    evItems.push(...(page.items || []));
+    cursor = page.hasMore ? page.nextCursor : null;
+  } while (cursor);
   // Nothing to judge yet: chunkCount 0 makes the next tick look again. Once
   // commit starts we go on with whatever there is.
   if (!evItems.length && (await getDisputeHeader(disputeID)).period === 0) {

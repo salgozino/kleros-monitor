@@ -1,5 +1,5 @@
-// helpers/kleros-liquid.mjs — reads of KlerosLiquid, the Kleros V1 contract.
-// The only place that knows its ABI. No key involved.
+// helpers/kleros-liquid.mjs — ABI and reads of KlerosLiquid, the Kleros V1
+// contract. No key involved.
 
 import { encodeFunctionData, decodeFunctionResult, parseAbi } from "viem";
 import { CORE } from "../config.mjs";

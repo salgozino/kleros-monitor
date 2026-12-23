@@ -74,10 +74,10 @@ beforeEach(async () => {
 
   mkdirSync(join(tmp, "bin"));
   writeFileSync(join(tmp, "evidence.json"), "[]");
-  writeFileSync(join(tmp, "bin", "agent"), `#!/bin/sh\necho run >> ${tmp}/agent-ran\n`, { mode: 0o755 });
   writeFileSync(join(tmp, "bin", "kleros"), `#!/usr/bin/env node
 const fs = require("node:fs");
 const a = process.argv.slice(2);
+fs.appendFileSync("${tmp}/kleros-calls", a.slice(0, 2).join(" ") + "\\n");
 if (a[a.indexOf("--chain") + 1] !== "gnosis") process.exit(9);
 const key = a.slice(0, 2).join(" ");
 const out = { "dispute policy": { metaEvidenceUri: "/ipfs/${META}" }, "court get": { policy: a[2] === "21" ? "${COURT}" : null }, "evidence list": { items: JSON.parse(fs.readFileSync("${tmp}/evidence.json")), hasMore: false }, "dispute get": { items: [] } };
@@ -157,7 +157,7 @@ describe("Gnosis entry scripts", () => {
     const dir = () => join(tmp, "dossiers", "gnosis-5-r0");
     const agentRuns = () => (existsSync(join(dir(), "agent-runs.jsonl")) ? readFileSync(join(dir(), "agent-runs.jsonl"), "utf8").match(/"spawned"/g)?.length ?? 0 : 0);
     const chunkCount = () => JSON.parse(readFileSync(join(dir(), "manifest.json"), "utf8")).chunkCount;
-    const tick = () => start("monitor.mjs", ["--dispatch"], { AGENT_BIN: join(tmp, "bin", "agent") }).done;
+    const tick = () => start("monitor.mjs", ["--dispatch"], { AGENT_BIN: "true" }).done;
 
     it("waits without an agent while there is no evidence, and launches it as soon as there is", async () => {
       period = 0;
@@ -174,6 +174,22 @@ describe("Gnosis entry scripts", () => {
       await tick();
       expect(agentRuns()).toBe(1);
       expect(chunkCount()).toBeGreaterThan(0);
+    });
+
+    it.each([[0, "evidence"], [1, "commit"]])("never takes a failed evidence query for no evidence (period %i, %s)", async (current) => {
+      period = 0;
+      await tick(); // nobody submitted anything yet
+      expect(agentRuns()).toBe(0);
+      period = current;
+      writeFileSync(join(tmp, "evidence.json"), "not json"); // the query fails
+      await tick();
+      expect(existsSync(join(dir(), "manifest.json"))).toBe(false);
+      expect(agentRuns()).toBe(1);
+    }, 15_000);
+
+    it("does not spend time on alert details that this mode never prints", async () => {
+      await tick();
+      expect(readFileSync(join(tmp, "kleros-calls"), "utf8")).not.toContain("dispute get");
     });
 
     it("launches the agent to download it itself when the script fails", async () => {

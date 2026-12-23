@@ -249,8 +249,8 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   // Best-effort enrichment (agentkit) only for what we are about to alert on.
-  for (const g of fresh) {
-    g.enrich = await enrichViaAgentkit(g.disputeID);
+  if (!gateMode && !dispatchMode) {
+    for (const g of fresh) g.enrich = await enrichViaAgentkit(g.disputeID);
   }
 
   // KlerosLiquid removes every stake of a juror that misses a vote or can no
@@ -364,7 +364,7 @@ async function downloadDossier({ disputeID, roundID }) {
   const dir = dossierDir(WORKDIR, disputeID, roundID);
   if (dossierBuilt(dir) || isPidAlive(readClaim(dir)?.pid)) return;
   const script = fileURLToPath(new URL("./dossier-builder.mjs", import.meta.url));
-  await execFile(process.execPath, [script, disputeID, String(roundID)], { timeout: 120_000 }).catch(() => {});
+  await execFile(process.execPath, [script, disputeID, String(roundID)], { timeout: 60_000 }).catch(() => {});
 }
 
 // Standalone execution guard — runs when invoked directly via `node monitor.mjs`.

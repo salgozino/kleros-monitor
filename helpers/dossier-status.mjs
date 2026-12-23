@@ -5,12 +5,10 @@
 // (lib/dispatcher.mjs) must agree on when a draw still needs an LLM agent.
 // Keep the predicate here so the two never drift apart.
 //
-// The dispatch tick downloads the dossier with a script before asking. So
-// Phase A (download) is left to an agent only when that failed and there is no
-// manifest.json. A manifest with chunkCount === 0 means that nobody submitted
-// evidence yet: during the evidence period (0) there is nothing to do.
-// Phase B (analysis) is pending during evidence and commit (0, 1) while
-// decision.json does not exist.
+// The dispatch tick downloads the dossier with a script before asking.
+// Phase A: no dossier, so the agent runs that script itself. Not during the
+// evidence period (0) when the manifest says nobody submitted anything yet.
+// Phase B (analysis): evidence or commit period (0, 1) without decision.json.
 // Ruled disputes never have pending work.
 
 import { existsSync, readFileSync } from "node:fs";
@@ -50,10 +48,11 @@ export function hasDecision(dir) {
  * @returns {{ phaseA: boolean, phaseB: boolean, pending: boolean, phaseHint: "A"|"B"|null }}
  */
 export function pendingWork(dispute, dir) {
-  if (!dispute || dispute.ruled) return { phaseA: false, phaseB: false, pending: false, phaseHint: null };
-  const period = dispute.period;
-  const phaseA = !dossierBuilt(dir);
-  if (phaseA && period === 0 && existsSync(`${dir}/manifest.json`)) return { phaseA: false, phaseB: false, pending: false, phaseHint: null };
+  const { period, ruled } = dispute ?? { ruled: true };
+  const built = dossierBuilt(dir);
+  const awaitingEvidence = !built && period === 0 && existsSync(`${dir}/manifest.json`);
+  if (ruled || awaitingEvidence) return { phaseA: false, phaseB: false, pending: false, phaseHint: null };
+  const phaseA = !built;
   // Period 2 (vote): Phase C is fully deterministic — agent does NOT act here.
   const phaseB = (period === 0 || period === 1) && !hasDecision(dir);
   const pending = phaseA || phaseB;
