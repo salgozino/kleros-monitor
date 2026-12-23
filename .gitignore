@@ -12,6 +12,7 @@ dossiers/*
 logs/*
 state*.json
 weekly-report-state.json
+closed-*.json
 agent-journal.jsonl
 
 # Dependencies
