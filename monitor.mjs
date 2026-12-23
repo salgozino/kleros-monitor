@@ -181,7 +181,7 @@ export async function main(argv = process.argv.slice(2)) {
 
   // Status mode is read-only: report what we already know, enriched live.
   if (statusOnly) {
-    console.log(`# kleros-draw-monitor · juror ${juror}`);
+    console.log(`# ${COURT_LABEL} · juror ${juror}`);
     console.log(`# bloque escaneado hasta: ${state.lastBlock} | head actual: ${head}`);
     const keys = Object.keys(state.seen);
     console.log(`# sorteos conocidos: ${keys.length}`);
@@ -358,13 +358,14 @@ export async function runDispatchTick({ draws, cfg = loadConfig(process.env), de
 // Standalone execution guard — runs when invoked directly via `node monitor.mjs`.
 if (import.meta.url === new URL(process.argv[1], "file://").href
     && !(await fanOut(fileURLToPath(import.meta.url), process.argv.slice(2), NETWORKS))) {
-  acquireLock();
+  // --status only reads: it needs no lock and must answer during a tick.
+  if (!process.argv.includes("--status")) acquireLock();
   // lib/networks.mjs stops a run that takes too long. Without this the lock
   // would stay and the next ticks would exit silently until it expires.
   process.once("SIGTERM", () => { releaseLock(); process.exit(143); });
   const standaloneArgv = process.argv.slice(2);
   const standaloneGate = standaloneArgv.includes("--gate");
-  const standaloneDispatch = standaloneArgv.includes("--dispatch");
+  const standaloneDispatch = standaloneArgv.includes("--dispatch") && !standaloneArgv.includes("--status");
 
   main(standaloneArgv)
     .then(async () => {

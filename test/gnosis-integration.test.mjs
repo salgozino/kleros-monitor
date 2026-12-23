@@ -138,6 +138,18 @@ describe("Gnosis entry scripts", () => {
     expect(await tick()).not.toContain("STAKE");
   }, 15_000);
 
+  it.each([["monitor.mjs", ["--status"]], ["bin/kleros-monitor.mjs", ["monitor", "--status"]]])("%s --status shows both networks, even while a tick holds the lock", async (script, args) => {
+    writeFileSync(lock, "");
+    writeFileSync(join(tmp, `state-${US.slice(2, 10)}.json`), JSON.stringify({ lastBlock: 7, seen: {} }));
+    writeFileSync(join(tmp, `state-gnosis-${US.slice(2, 10)}.json`), JSON.stringify({ lastBlock: 8, seen: { "5/0": [0, 2] } }));
+    const r = await start(script, args, { NETWORKS: "arbitrum,gnosis", RPC_URLS: JSON.stringify([url]) }).done;
+    expect(r).toMatchObject({ code: 0, stderr: "" });
+    expect(r.stdout).toContain("KLEROS COURT V2 · juror");
+    expect(r.stdout).toContain("KLEROS COURT V1 · GNOSIS · juror");
+    expect(r.stdout).toMatch(/Disputa 5 · Ronda 0[^]*commit \(1\)/);
+    expect(existsSync(lock)).toBe(true);
+  }, 15_000);
+
   it("a stopped monitor releases its lock, so the next tick is not skipped", async () => {
     hang = true;
     const { child, done } = start("monitor.mjs", ["--dispatch"]);

@@ -48,6 +48,7 @@ export function acquireLock() {
 
 // Release the single-instance lock. Safe to call even if acquireLock was never called.
 export function releaseLock() {
+  if (lockFd === null) return; // not ours
   try { closeSync(lockFd); } catch {}
   try { unlinkSync(LOCK_FILE); } catch {}
 }

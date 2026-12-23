@@ -47,43 +47,26 @@ Options:
   --help, -h               Show this help and exit.
 `.trim();
 
+// The cron entry scripts own their lock, their output and the run of every
+// enabled network, so they are executed as they are, never imported.
+async function runEntry(script, args) {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const path = fileURLToPath(new URL(`../${script}`, import.meta.url));
+  process.exitCode = spawnSync(process.execPath, [path, ...args], { stdio: "inherit" }).status ?? 1;
+}
+
 const [, , subcommand, ...rest] = process.argv;
 
 switch (subcommand) {
   case "monitor":
-  case "watch": {
-    if (rest.includes("--dispatch") && !rest.includes("--status")) {
-      // --dispatch needs the standalone guard in monitor.mjs for the lock +
-      // stdout contract, so re-exec the module directly (same as `dispatch`).
-      // --status is read-only and must not trigger dispatch side effects.
-      const { execFileSync } = await import("node:child_process");
-      const { fileURLToPath } = await import("node:url");
-      const monitorPath = fileURLToPath(new URL("../monitor.mjs", import.meta.url));
-      try {
-        execFileSync(process.execPath, [monitorPath, "--dispatch", ...rest.filter(a => a !== "--dispatch")], { stdio: "inherit" });
-      } catch (err) {
-        process.exit(typeof err.status === "number" ? err.status : 1);
-      }
-    } else {
-      const { main } = await import("../monitor.mjs");
-      await main(rest);
-    }
+  case "watch":
+    await runEntry("monitor.mjs", rest);
     break;
-  }
 
-  case "dispatch": {
-    // Standalone guard in monitor.mjs owns the lock + stdout contract, so
-    // re-exec the module as a direct script rather than calling main().
-    const { execFileSync } = await import("node:child_process");
-    const { fileURLToPath } = await import("node:url");
-    const monitorPath = fileURLToPath(new URL("../monitor.mjs", import.meta.url));
-    try {
-      execFileSync(process.execPath, [monitorPath, "--dispatch", ...rest], { stdio: "inherit" });
-    } catch (err) {
-      process.exit(typeof err.status === "number" ? err.status : 1);
-    }
+  case "dispatch":
+    await runEntry("monitor.mjs", ["--dispatch", ...rest]);
     break;
-  }
 
   case "dossier":
   case "evidence-download": {
@@ -92,11 +75,9 @@ switch (subcommand) {
     break;
   }
 
-  case "vote-executor": {
-    const { main } = await import("../phase-c-executor.mjs");
-    await main(rest);
+  case "vote-executor":
+    await runEntry("phase-c-executor.mjs", rest);
     break;
-  }
 
   case "doctor": {
     const { runDoctor } = await import("../lib/doctor.mjs");
