@@ -8,10 +8,10 @@
 import { readFileSync } from "node:fs";
 import { createPublicClient, createWalletClient, encodePacked, fallback, http, keccak256, zeroHash } from "viem";
 import { gnosis } from "viem/chains";
-import ABI from "../abis/kleros-liquid.mjs";
 import { jurorAccount } from "../address.mjs";
 import { CORE, KLEROS_JUROR_HOME, RPC_URLS } from "../config.mjs";
 import { PERIOD_NAMES } from "../constants.mjs";
+import { LIQUID_ABI, lastRound, readDispute, readSeats } from "./kleros-liquid.mjs";
 
 const JUSTIFICATION_URL = "https://kleros-api.netlify.app/.netlify/functions/put-justification";
 const RECEIPT_TIMEOUT_MS = 60_000;
@@ -19,26 +19,23 @@ const MAX_CHOICES = 1000n; // far above any ballot we vote; keeps the reveal sea
 
 const transport = fallback(RPC_URLS.map((url) => http(url, { timeout: 15_000 })));
 const client = createPublicClient({ chain: gnosis, transport });
-const read = (functionName, args) => client.readContract({ address: CORE, abi: ABI, functionName, args });
 const account = () => jurorAccount(KLEROS_JUROR_HOME);
 
 /** Our seats in a round, with what the contract stores for each. */
-async function readSeats(dispute, round, voteIDs) {
+async function ourSeats(dispute, round, voteIDs) {
   const juror = account().address;
-  return Promise.all(voteIDs.map(async (id) => {
-    const [owner, commit, , voted] = await read("getVote", [BigInt(dispute), BigInt(round), BigInt(id)]);
-    if (owner !== juror) throw new Error(`vote ${id} belongs to ${owner}, not to our key`);
-    return { id: BigInt(id), commit, voted };
-  }));
+  const seats = await readSeats(dispute, round, voteIDs);
+  const foreign = seats.find((s) => s.account !== juror);
+  if (foreign) throw new Error(`vote ${foreign.id} belongs to ${foreign.account}, not to our key`);
+  return seats;
 }
 
 /** @returns {Promise<{ period: string, actionRequired: "commit"|"reveal"|"none" }>} */
 export async function status(dispute, round, voteIDs) {
-  const [[, , , periodIndex], [votesLengths]] = await Promise.all([read("disputes", [BigInt(dispute)]), read("getDispute", [BigInt(dispute)])]);
-  const period = PERIOD_NAMES[periodIndex];
+  const period = PERIOD_NAMES[(await readDispute(dispute)).period];
   // Votes always go to the current round: an old one has nothing left to do.
-  if (!["commit", "vote"].includes(period) || votesLengths.length - 1 !== Number(round)) return { period, actionRequired: "none" };
-  const seats = await readSeats(dispute, round, voteIDs);
+  if (!["commit", "vote"].includes(period) || await lastRound(dispute) !== Number(round)) return { period, actionRequired: "none" };
+  const seats = await ourSeats(dispute, round, voteIDs);
   if (period === "commit") return { period, actionRequired: seats.some((s) => s.commit === zeroHash) ? "commit" : "none" };
   return { period, actionRequired: seats.some((s) => s.commit !== zeroHash && !s.voted) ? "reveal" : "none" };
 }
@@ -55,7 +52,7 @@ const commitment = (choice, salt) => keccak256(encodePacked(["uint256", "uint256
 /** Simulate, and with `broadcast` send and wait until it is mined. */
 async function send(functionName, args, broadcast) {
   // viem's full message lists the arguments, and the salt is one of them.
-  const { request } = await client.simulateContract({ account: account(), address: CORE, abi: ABI, functionName, args })
+  const { request } = await client.simulateContract({ account: account(), address: CORE, abi: LIQUID_ABI, functionName, args })
     .catch((e) => { throw new Error(e.shortMessage ?? `${functionName} simulation failed`); });
   if (!broadcast) return { ok: true, broadcast };
   const hash = await createWalletClient({ chain: gnosis, transport }).writeContract(request)
@@ -67,14 +64,14 @@ async function send(functionName, args, broadcast) {
 
 export async function commit(dispute, round, voteIDs, choice, { broadcast }) {
   // The contract only sees a hash now: it would refuse the choice at the reveal.
-  const [, , accepted] = await read("disputes", [BigInt(dispute)]);
+  const { choices: accepted } = await readDispute(dispute);
   if (choice > accepted || choice > MAX_CHOICES) throw new Error(`choice ${choice} is not accepted by the contract (0 to ${accepted})`);
-  const open = (await readSeats(dispute, round, voteIDs)).filter((s) => s.commit === zeroHash).map((s) => s.id);
+  const open = (await ourSeats(dispute, round, voteIDs)).filter((s) => s.commit === zeroHash).map((s) => s.id);
   return send("castCommit", [BigInt(dispute), open, commitment(BigInt(choice), await saltFor(dispute, round))], broadcast);
 }
 
 export async function reveal(dispute, round, voteIDs, { broadcast, justificationFile }) {
-  const seats = (await readSeats(dispute, round, voteIDs)).filter((s) => s.commit !== zeroHash && !s.voted);
+  const seats = (await ourSeats(dispute, round, voteIDs)).filter((s) => s.commit !== zeroHash && !s.voted);
   const salt = await saltFor(dispute, round);
   let choice = 0n;
   while (choice <= MAX_CHOICES && commitment(choice, salt) !== seats[0].commit) choice++;

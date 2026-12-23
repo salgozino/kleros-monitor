@@ -4,6 +4,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { decodeFunctionData, encodeFunctionResult } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 const ZERO = `0x${"0".repeat(64)}`;
@@ -32,6 +33,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.doUnmock("viem");
+  vi.doUnmock("../helpers/rpc.mjs");
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -59,12 +61,18 @@ function writes({ functionName, args }) {
 
 async function tick() {
   vi.resetModules();
+  vi.doMock("../helpers/rpc.mjs", () => ({
+    rpcWithRetry: async (_method, [{ data }]) => {
+      const { LIQUID_ABI: abi } = await import("../helpers/kleros-liquid.mjs");
+      const call = decodeFunctionData({ abi, data });
+      return encodeFunctionResult({ abi, functionName: call.functionName, result: reads(call) });
+    },
+  }));
   vi.doMock("viem", async (original) => {
     const viem = await original();
     return {
       ...viem,
       createPublicClient: () => ({
-        readContract: async (call) => reads(call),
         simulateContract: async (call) => {
           if (chain.revert) {
             const cause = new viem.ContractFunctionRevertedError({ abi: call.abi, functionName: call.functionName, message: "boom" });

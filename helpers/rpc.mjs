@@ -18,7 +18,7 @@ export async function rpc(endpoint, method, params, timeoutMs = 20_000) {
     });
     const text = await res.text();
     let j;
-    try { j = JSON.parse(text); } catch { throw new Error(`non-JSON response from ${endpoint}: ${text.slice(0, 80)}`); }
+    try { j = JSON.parse(text); } catch { throw new Error(`non-JSON response from ${new URL(endpoint).host}: ${text.slice(0, 80)}`); }
     if (j.error) throw new Error(`rpc ${method}: ${j.error.message || JSON.stringify(j.error)}`);
     return j.result;
   } finally { clearTimeout(t); }

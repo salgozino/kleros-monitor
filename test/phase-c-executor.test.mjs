@@ -19,7 +19,8 @@ function addDraw(dispute, period, actionRequired = "none") {
 async function tick() {
   calls = [];
   vi.resetModules();
-  vi.doMock("node:child_process", () => ({
+  vi.doMock("node:child_process", async (original) => ({
+    ...(await original()),
     execFileSync: (_bin, args) => {
       const dispute = args[args.indexOf("--dispute") + 1];
       calls.push(`${args[0]} ${dispute}`);
