@@ -3,8 +3,9 @@
 // Implements the harness adapter interface:
 //   { name: string, renderSkill(config, ctx) -> string }
 //
-// renderSkill is a PURE function: reads the template and substitutes
-// {{WORKDIR}}, {{DISPUTE}} and {{ROUND}} via plain String.replaceAll.
+// renderSkill reads the template and substitutes {{WORKDIR}}, {{DISPUTE}},
+// {{ROUND}}, {{DOSSIER}}, {{NETWORK}} and {{COURT}} via plain replaceAll. The
+// network is the one this process serves (KLEROS_NETWORK).
 // No file writes, no subprocess calls, no side effects.
 //
 // Template location: harnesses/hermes/veredict-skill.md (sibling file).
@@ -14,6 +15,14 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
+
+import { NETWORK } from "../../config.mjs";
+import { dossierDir } from "../../helpers/dossier-status.mjs";
+
+const COURT_NAMES = {
+  arbitrum: "Kleros Court v2 (Arbitrum One)",
+  gnosis: "Kleros Court v1 (Gnosis Chain)",
+};
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TEMPLATE_PATH = join(__dirname, "veredict-skill.md");
@@ -38,6 +47,9 @@ export function renderSkill(config, ctx) {
   const template = readFileSync(TEMPLATE_PATH, "utf8");
 
   return template
+    .replaceAll("{{COURT}}", COURT_NAMES[NETWORK])
+    .replaceAll("{{NETWORK}}", NETWORK)
+    .replaceAll("{{DOSSIER}}", dossierDir(config.WORKDIR, ctx.dispute, ctx.round))
     .replaceAll("{{WORKDIR}}", config.WORKDIR)
     .replaceAll("{{DISPUTE}}", String(ctx.dispute))
     .replaceAll("{{ROUND}}", String(ctx.round));

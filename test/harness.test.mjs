@@ -121,7 +121,7 @@ describe("renderSkill — token parity", () => {
       expect(output, `Unresolved token: ${token}`).not.toContain(token);
     }
 
-    // Sanity: the template must carry exactly the three supported tokens.
-    expect(uniqueTokens.sort()).toEqual(["{{DISPUTE}}", "{{ROUND}}", "{{WORKDIR}}"]);
+    // Sanity: the template must carry exactly the supported tokens.
+    expect(uniqueTokens.sort()).toEqual(["{{COURT}}", "{{DISPUTE}}", "{{DOSSIER}}", "{{NETWORK}}", "{{ROUND}}", "{{WORKDIR}}"]);
   });
 });

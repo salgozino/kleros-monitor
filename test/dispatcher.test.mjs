@@ -73,15 +73,23 @@ function makeDeps(over = {}) {
 // ── pending-work predicate ───────────────────────────────────────────────────
 
 describe("pendingWork — shared predicate", () => {
-  it("period 0 with no manifest -> phase A pending", () => {
+  it("period 0 with no manifest (the download failed) -> phase A pending", () => {
     const w = pendingWork({ period: 0, ruled: false }, dirOf(1, 0));
-    expect(w).toMatchObject({ phaseA: true, phaseB: false, pending: true, phaseHint: "A" });
+    expect(w).toMatchObject({ phaseA: true, pending: true, phaseHint: "A" });
   });
 
-  it("period 0 with manifest chunkCount 0 -> phase A pending", () => {
+  it("period 0 with evidence and no decision -> phase B pending: start early", () => {
+    writeManifest(1, 0, 3);
+    expect(pendingWork({ period: 0, ruled: false }, dirOf(1, 0)).phaseHint).toBe("B");
+    writeDecision(1, 0);
+    expect(pendingWork({ period: 0, ruled: false }, dirOf(1, 0)).pending).toBe(false);
+  });
+
+  it("chunkCount 0: nothing to do during evidence, work for the agent once commit starts", () => {
     writeManifest(1, 0, 0);
     expect(dossierBuilt(dirOf(1, 0))).toBe(false);
-    expect(pendingWork({ period: 0, ruled: false }, dirOf(1, 0)).phaseHint).toBe("A");
+    expect(pendingWork({ period: 0, ruled: false }, dirOf(1, 0)).pending).toBe(false);
+    expect(pendingWork({ period: 1, ruled: false }, dirOf(1, 0)).phaseHint).toBe("A");
   });
 
   it("period 1, dossier built, no decision -> phase B pending", () => {

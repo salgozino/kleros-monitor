@@ -4,7 +4,8 @@
 //   node dossier-builder.mjs <disputeID> <roundID>
 //
 // Pipeline:
-//   1. Read the dispute template + evidence URIs from on-chain events.
+//   1. Read the resolution criteria: the dispute template (Kleros V2) or the
+//      MetaEvidence and the court policy (Kleros V1).
 //   2. Download IPFS artifacts (template JSON, evidence files incl. PDFs).
 //   3. Extract text from PDFs/images metadata into plain-text chunks.
 //   4. Write /root/kleros-monitor/dossiers/<dispute>-r<round>/ with:
@@ -16,16 +17,17 @@
 // Everything here is mechanical: no reasoning, no token cost. The 1-hour
 // script timeout of Hermes cron covers even huge PDFs comfortably.
 
-import { mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { statSync as fsStatSync } from "node:fs";
 
-import { CORE, DISPUTERESOLVER, DRT, RPC_URLS, IPFS_GATEWAYS, WORKDIR, EVIDENCE_CHAIN } from "./config.mjs";
+import { CORE, DISPUTERESOLVER, DRT, RPC_URLS, IPFS_GATEWAYS, WORKDIR, NETWORK, EVIDENCE_CHAIN } from "./config.mjs";
 import { rpcWithRetry, getLogs } from "./helpers/rpc.mjs";
-import { fetchIpfs } from "./helpers/ipfs.mjs";
+import { dossierDir } from "./helpers/dossier-status.mjs";
+import { getDisputeHeader } from "./helpers/dispute.mjs";
+import { fetchIpfs, ipfsPath } from "./helpers/ipfs.mjs";
+import { courtPolicyUri, fetchCriteria } from "./helpers/meta-evidence.mjs";
 import { sleep } from "./helpers/utils.mjs";
-
-const DOSSIER_DIR = `${WORKDIR}/dossiers`;
 
 // Extract text from a file based on its type. Returns { text, meta } or null.
 function extractText(filePath, mime) {
@@ -66,17 +68,9 @@ function extractText(filePath, mime) {
   return null;
 }
 
-export async function main(argv = process.argv.slice(2)) {
-  const [disputeID, roundArg] = argv;
-  if (!disputeID) { console.error("usage: dossier-builder.mjs <disputeID> [round]"); process.exit(1); }
-
-  const dir = `${DOSSIER_DIR}/${disputeID}-r${roundArg ?? 0}`;
-  mkdirSync(`${dir}/evidence`, { recursive: true });
-  mkdirSync(`${dir}/chunks`, { recursive: true });
-
-  const manifest = { disputeID, round: Number(roundArg ?? 0), builtAt: new Date().toISOString(), sources: [], files: [], warnings: [] };
-
-  // ---- 1. Template: find the dispute CREATION tx via DisputeCreation event
+// Kleros V2: the template is in the dispute creation receipt.
+async function writeTemplateV2(disputeID, dir, manifest) {
+  // Find the dispute CREATION tx via DisputeCreation event
   // (the Draw event fires in a later tx; the template lives in the creation
   // receipt, as observed on dispute #163).
   const headHex = await rpcWithRetry("eth_blockNumber", []);
@@ -126,33 +120,70 @@ export async function main(argv = process.argv.slice(2)) {
   } else {
     manifest.warnings.push("NewTemplate event not found in creation receipt — template must be fetched manually");
   }
+  return !!tplLog;
+}
+
+// Kleros V1: MetaEvidence of the arbitrable, plus the policy of the court that
+// holds the dispute (a stake also makes us drawable in the parent courts).
+// Without the criteria there is no usable dossier: fail before the manifest is
+// written, so the next tick retries.
+async function writeTemplateV1(disputeID, dir, manifest) {
+  const { uri, template } = await fetchCriteria(disputeID, dir);
+  writeFileSync(`${dir}/template.json`, JSON.stringify(template, null, 2));
+  manifest.sources.push({ type: "metaEvidence", uri });
+  manifest.files.push({ path: "template.json", kind: "resolution-criteria" });
+  if (!template.answers.length) manifest.warnings.push("ballot is not a plain single-select list: it will NOT be voted automatically, tell the operator");
+
+  const { courtID } = await getDisputeHeader(disputeID);
+  const path = ipfsPath(courtPolicyUri(courtID));
+  const bytes = path ? await fetchIpfs(path, `${dir}/evidence/court-policy-${courtID}`) : 0;
+  manifest.sources.push({ type: "court-policy", courtID, uri: path, bytes });
+  if (!bytes) manifest.warnings.push(`could not fetch the policy of court ${courtID}`);
+  return true;
+}
+
+export async function main(argv = process.argv.slice(2)) {
+  const [disputeID, roundArg] = argv;
+  if (!disputeID) { console.error("usage: dossier-builder.mjs <disputeID> [round]"); process.exit(1); }
+
+  const dir = dossierDir(WORKDIR, disputeID, roundArg ?? 0);
+  rmSync(`${dir}/manifest.json`, { force: true }); // no manifest = not downloaded
+  mkdirSync(`${dir}/evidence`, { recursive: true });
+  mkdirSync(`${dir}/chunks`, { recursive: true });
+
+  const manifest = { disputeID, round: Number(roundArg ?? 0), builtAt: new Date().toISOString(), sources: [], files: [], warnings: [] };
+
+  // ---- 1. Resolution criteria, written to template.json ----
+  const hasTemplate = NETWORK === "arbitrum"
+    ? await writeTemplateV2(disputeID, dir, manifest)
+    : await writeTemplateV1(disputeID, dir, manifest);
 
   // Evidence: use the Kleros Agent Kit (`kleros evidence list`), which resolves
   // evidence submissions + their IPFS CIDs for a dispute correctly across
   // resolvers. The previous hand-rolled event scraping matched no events on
   // this resolver and always returned zero evidence files.
-  const cidFromUri = (u) => {
-    const m = String(u || "").match(/(?:ipfs:\/\/|ipfs\/)?(Qm[1-9A-HJ-NP-Za-km-z]{44}|baf[a-z0-9]{20,})/);
-    return m ? m[1] : null;
-  };
-  let evItems = [];
-  try {
-    let cursor = null;
-    do {
-      const args = ["evidence", "list", "--chain", EVIDENCE_CHAIN, "--dispute", String(disputeID), "--format", "json", "--limit", "100"];
-      if (cursor) args.push("--cursor", cursor);
-      const out = execFileSync("kleros", args, { maxBuffer: 64 * 1024 * 1024, timeout: 120_000 }).toString();
-      const parsed = JSON.parse(out);
-      evItems = evItems.concat(parsed.items || []);
-      cursor = parsed.hasMore ? parsed.nextCursor : null;
-    } while (cursor);
-  } catch (e) {
-    manifest.warnings.push(`kleros evidence list failed: ${String(e.message || e).slice(0, 160)}`);
+  // A failed query must stop here: it is not the same as "no evidence".
+  const evItems = [];
+  let cursor = null;
+  do {
+    const args = ["evidence", "list", "--chain", EVIDENCE_CHAIN, "--dispute", String(disputeID), "--format", "json", "--limit", "100"];
+    if (cursor) args.push("--cursor", cursor);
+    const page = JSON.parse(execFileSync("kleros", args, { maxBuffer: 64 * 1024 * 1024, timeout: 120_000 }).toString());
+    evItems.push(...(page.items || []));
+    cursor = page.hasMore ? page.nextCursor : null;
+  } while (cursor);
+  // Nothing to judge yet: chunkCount 0 makes the next tick look again. Once
+  // commit starts we go on with whatever there is.
+  if (!evItems.length && (await getDisputeHeader(disputeID)).period === 0) {
+    manifest.chunkCount = 0;
+    writeFileSync(`${dir}/manifest.json`, JSON.stringify(manifest, null, 2));
+    console.log(JSON.stringify({ ok: true, dir, chunks: 0, awaitingEvidence: true, warnings: manifest.warnings }, null, 2));
+    return;
   }
   let idx = 0;
   for (const it of evItems) {
     // The actual attachment/file (PDF, image, etc.) lives in fileUri/attachedUri.
-    const fileCid = cidFromUri(it.fileUri || it.attachedUri);
+    const fileCid = ipfsPath(it.fileUri || it.attachedUri);
     if (fileCid) {
       const fname = `${dir}/evidence/ev-${String(idx++).padStart(3, "0")}-${fileCid.slice(0, 10)}`;
       const size = await fetchIpfs(fileCid, fname);
@@ -161,7 +192,7 @@ export async function main(argv = process.argv.slice(2)) {
       await sleep(300);
     }
     // The evidence document itself (ERC-1497 JSON), when distinct from the file.
-    const docCid = cidFromUri(it.uri);
+    const docCid = ipfsPath(it.uri);
     if (docCid && docCid !== fileCid) {
       const fname = `${dir}/evidence/ev-${String(idx++).padStart(3, "0")}-${docCid.slice(0, 10)}`;
       const size = await fetchIpfs(docCid, fname);
@@ -185,11 +216,11 @@ export async function main(argv = process.argv.slice(2)) {
   // Policy URI from the template (court policy).
   try {
     const parsed = JSON.parse(readFileSync(`${dir}/template.json`, "utf8"));
-    const m = (parsed.policyURI || "").match(/(?:ipfs:\/\/|\/ipfs\/)?(Qm[1-9A-HJ-NP-Za-km-z]{44}|baf[a-z0-9]{20,})/);
-    if (m) {
-      const psize = await fetchIpfs(m[1], `${dir}/evidence/policy-${m[1].slice(0, 10)}`);
-      manifest.sources.push({ type: "policy", cid: m[1], bytes: psize });
-      if (!psize) manifest.warnings.push(`could not fetch policy CID ${m[1]}`);
+    const policy = ipfsPath(parsed.policyURI);
+    if (policy) {
+      const psize = await fetchIpfs(policy, `${dir}/evidence/policy-${policy.slice(0, 10)}`);
+      manifest.sources.push({ type: "policy", cid: policy, bytes: psize });
+      if (!psize) manifest.warnings.push(`could not fetch policy CID ${policy}`);
     }
   } catch {}
 
@@ -220,7 +251,7 @@ export async function main(argv = process.argv.slice(2)) {
     dir,
     chunks: chunkIdx,
     evidenceFiles: manifest.sources.filter((s) => s.type === "evidence").length,
-    hasTemplate: !!tplLog,
+    hasTemplate,
     warnings: manifest.warnings,
   }, null, 2));
 }

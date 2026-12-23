@@ -38,6 +38,9 @@
 // responsible for keeping it clean public markdown only (no session ids, no
 // machine-parseable headers): whatever is in that file goes on-chain as-is.
 //
+// Kleros V1 (Gnosis) has no on-chain text: there the file is signed and posted to
+// Kleros's justification service right before the reveal.
+//
 // Safety: simulate is the default; only --broadcast sends. This script is
 // invoked WITH --broadcast by the cron job (the human already approved the
 // on-chain action when the LLM wrote decision.json + verdict.md).
@@ -47,8 +50,12 @@
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { WORKDIR, KLEROS_JUROR_HOME } from "./config.mjs";
+import { WORKDIR, KLEROS_JUROR_HOME, NETWORK, NETWORKS } from "./config.mjs";
+import { dossierDir } from "./helpers/dossier-status.mjs";
+import * as v1 from "./helpers/v1-voting.mjs";
+import { fanOut } from "./lib/networks.mjs";
 import { loadState, STATE_FILE } from "./helpers/state.mjs";
 
 // --home flag: routes kleros-juror to the operator's key directory.
@@ -57,6 +64,10 @@ const HOME_ARGS = ["--home", KLEROS_JUROR_HOME];
 
 // Derive CORE from config (not from constants — operator may override).
 import { CORE } from "./config.mjs";
+
+// kleros-juror only knows Kleros V2 on Arbitrum. The other networks run V1,
+// where helpers/v1-voting.mjs signs with the same key.
+const V2 = NETWORK === "arbitrum";
 
 // Broadcast is controlled by env var (scheduler passes no CLI args reliably).
 const BROADCAST = process.env.PHASE_C_BROADCAST === "1";
@@ -98,7 +109,7 @@ function saveClosed(closed) {
 // Cross-checks dispute/round against the folder identity so a stray/copied
 // decision.json from another dispute can never get acted on by mistake.
 function readDecision(dispute, round) {
-  const p = `${WORKDIR}/dossiers/${dispute}-r${round}/decision.json`;
+  const p = `${dossierDir(WORKDIR, dispute, round)}/decision.json`;
   if (!existsSync(p)) return null;
   try {
     const d = JSON.parse(readFileSync(p, "utf8"));
@@ -116,7 +127,7 @@ function readDecision(dispute, round) {
 // Returns null on: file missing, JSON parse error, missing `answers`, non-array, or empty array.
 // Never throws.
 function readTemplateAnswers(dispute, round) {
-  const p = `${WORKDIR}/dossiers/${dispute}-r${round}/template.json`;
+  const p = `${dossierDir(WORKDIR, dispute, round)}/template.json`;
   try {
     const txt = readFileSync(p, "utf8");
     const obj = JSON.parse(txt);
@@ -148,7 +159,7 @@ function klerosCommit(dispute, round, votes, choice) {
 }
 
 function klerosReveal(dispute, round, votes, choice) {
-  const verdictPath = `${WORKDIR}/dossiers/${dispute}-r${round}/verdict.md`;
+  const verdictPath = `${dossierDir(WORKDIR, dispute, round)}/verdict.md`;
   const base = ["reveal", "--dispute", String(dispute), "--round", String(round), "--votes", votes, "--choice", String(choice), "--justification", `@${verdictPath}`, ...HOME_ARGS];
   const sim = execFileSync("kleros-juror", [...base], { encoding: "utf8", timeout: 90_000 });
   const simJson = JSON.parse(sim);
@@ -157,15 +168,15 @@ function klerosReveal(dispute, round, votes, choice) {
   return { broadcast: true, json: JSON.parse(out) };
 }
 
-function processDraw(key, onchainVotes, closed) {
+async function processDraw(key, onchainVotes, closed) {
   const [dispute, round] = key.split("/");
   const votes = onchainVotes.join(",");
   const v = readDecision(dispute, round);
-  if (!v) {
+  if (!v && V2) {
     log(`draw ${key}: no decision.json yet (Fase B pending) — skip`);
     return;
   }
-  const status = klerosStatus(dispute, round, votes);
+  const status = V2 ? klerosStatus(dispute, round, votes) : await v1.status(dispute, round, onchainVotes);
   if (status.parseError) throw new Error(`status error ${status.parseError}`);
   const period = status.period;
   if (period === "execution") {
@@ -175,6 +186,22 @@ function processDraw(key, onchainVotes, closed) {
     return;
   }
   const actionReq = status.actionRequired;
+
+  // On V1 the committed choice is recovered from the chain, so a reveal needs
+  // nothing from the dossier and no file problem below can stop it.
+  if (!V2 && actionReq === "reveal") {
+    log(`draw ${key}: REVEAL broadcast=${BROADCAST}`);
+    const r = await v1.reveal(dispute, round, onchainVotes, {
+      broadcast: BROADCAST,
+      justificationFile: `${dossierDir(WORKDIR, dispute, round)}/verdict.md`,
+    });
+    log(`draw ${key}: reveal result ${JSON.stringify(r)}`);
+    return;
+  }
+  if (!v) {
+    log(`draw ${key}: no decision.json yet (Fase B pending) — skip`);
+    return;
+  }
 
   // Vote-safety guard: cross-validate CHOICE against the dossier's actual
   // ruling range before any on-chain call. Fail-closed on all failure modes.
@@ -201,8 +228,10 @@ function processDraw(key, onchainVotes, closed) {
 
   if (period === "commit" && (actionReq === "commit" || actionReq === "commit_or_reveal")) {
     log(`draw ${key}: COMMIT choice=${v.choice} broadcast=${BROADCAST}`);
-    const r = klerosCommit(dispute, round, votes, v.choice);
-    log(`draw ${key}: commit result ${JSON.stringify(r.json || r.simJson).slice(0, 200)}`);
+    const r = V2
+      ? klerosCommit(dispute, round, votes, v.choice)
+      : await v1.commit(dispute, round, onchainVotes, v.choice, { broadcast: BROADCAST });
+    log(`draw ${key}: commit result ${JSON.stringify(r.json || r.simJson || r).slice(0, 200)}`);
   } else if (period === "vote" && actionReq === "reveal") {
     log(`draw ${key}: REVEAL choice=${v.choice} broadcast=${BROADCAST}`);
     const r = klerosReveal(dispute, round, votes, v.choice);
@@ -212,7 +241,7 @@ function processDraw(key, onchainVotes, closed) {
   }
 }
 
-export function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2)) {
   const st = loadState();
   if (!st || !st.seen || Object.keys(st.seen).length === 0) {
     // Silent: nothing to do, don't notify (watchdog pattern).
@@ -225,11 +254,11 @@ export function main(argv = process.argv.slice(2)) {
   let failed = 0;
   for (const key of open) {
     try {
-      processDraw(key, st.seen[key], closed);
+      await processDraw(key, st.seen[key], closed);
     } catch (e) {
       // One failing draw must not cost us the votes of the others.
       // stderr plus the exit code is what the scheduler reports to the operator.
-      const line = `draw ${key}: ERROR ${e.message || e}`;
+      const line = `draw ${key}: ERROR ${e.shortMessage || e.message || e}`;
       log(line);
       console.error(line);
       failed++;
@@ -239,7 +268,18 @@ export function main(argv = process.argv.slice(2)) {
   log(`tick: ${keys.length} draws, ${keys.length - open.length} already closed, ${failed} failed, ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
 }
 
+// Longer than the slowest single V2 draw (status 60s, simulate 90s, broadcast
+// 90s), short enough for two more ticks in a 10-minute vote period.
+const TICK_TIMEOUT_MS = 250_000;
+
 // Standalone execution guard — runs when invoked directly via `node phase-c-executor.mjs`.
 if (import.meta.url === new URL(process.argv[1], "file://").href) {
-  try { main(process.argv.slice(2)); } catch (e) { log(`ERROR ${e.message || e}`); process.exitCode = 1; }
+  try {
+    const args = process.argv.slice(2);
+    if (!(await fanOut(fileURLToPath(import.meta.url), args, NETWORKS, { timeoutMs: TICK_TIMEOUT_MS }))) await main(args);
+  } catch (e) {
+    log(`ERROR ${e.message || e}`);
+    console.error(`ERROR ${e.message || e}`);
+    process.exitCode = 1;
+  }
 }

@@ -8,6 +8,7 @@
 import { existsSync, readFileSync, writeFileSync, renameSync, openSync, closeSync, statSync, unlinkSync } from "node:fs";
 import { WORKDIR } from "../config.mjs";
 import { deriveJuror } from "../address.mjs";
+import { NETWORK_PREFIX } from "./dossier-status.mjs";
 
 // Prefer an explicit env override; fall back to deriving from the key file.
 // deriveJuror() is called lazily — whenever KLEROS_JUROR_ADDRESS is absent OR
@@ -17,8 +18,8 @@ import { deriveJuror } from "../address.mjs";
 // of the real juror address.
 const jurorAddr = (process.env.KLEROS_JUROR_ADDRESS || deriveJuror()).toLowerCase();
 
-export const STATE_FILE = `${WORKDIR}/state-${jurorAddr.slice(2, 10)}.json`;
-export const LOCK_FILE = `/tmp/kleros-draw-monitor-${jurorAddr.slice(2, 10)}.lock`;
+export const STATE_FILE = `${WORKDIR}/state-${NETWORK_PREFIX}${jurorAddr.slice(2, 10)}.json`;
+export const LOCK_FILE = `/tmp/kleros-draw-monitor-${NETWORK_PREFIX}${jurorAddr.slice(2, 10)}.lock`;
 
 export function loadState() {
   if (!existsSync(STATE_FILE)) return null;
@@ -47,6 +48,7 @@ export function acquireLock() {
 
 // Release the single-instance lock. Safe to call even if acquireLock was never called.
 export function releaseLock() {
+  if (lockFd === null) return; // not ours
   try { closeSync(lockFd); } catch {}
   try { unlinkSync(LOCK_FILE); } catch {}
 }

@@ -14,34 +14,30 @@
 // Safety: never touches the private key, never broadcasts anything. Read-only.
 
 import { execFile as execFileCb } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { encodeFunctionData, decodeFunctionResult } from "viem";
-
-import { CORE, WORKDIR, loadConfig } from "./config.mjs";
-import { TOPIC_DRAW, PERIOD_NAMES, INIT_LOOKBACK_BLOCKS } from "./constants.mjs";
+import { CORE, WORKDIR, NETWORK, NETWORKS, EVIDENCE_CHAIN, loadConfig } from "./config.mjs";
+import { TOPIC_DRAW, PERIOD_NAMES, COURT_LABELS, INIT_LOOKBACK_BLOCKS } from "./constants.mjs";
 import { deriveJuror } from "./address.mjs";
-import ROUND_ABI from "./abis/round.mjs";
 import { rpcWithRetry } from "./helpers/rpc.mjs";
 import { loadState, saveState, acquireLock, releaseLock } from "./helpers/state.mjs";
 import { hex } from "./helpers/utils.mjs";
 import { getDisputeHeader } from "./helpers/dispute.mjs";
+import { getOurVoteIDs } from "./helpers/our-votes.mjs";
+import { isStaked } from "./helpers/kleros-liquid.mjs";
 import { dossierDir, dossierBuilt, pendingWork } from "./helpers/dossier-status.mjs";
-import { reconcile } from "./lib/dispatcher.mjs";
+import { isPidAlive, readClaim, reconcile } from "./lib/dispatcher.mjs";
+import { fanOut } from "./lib/networks.mjs";
 
 const execFile = promisify(execFileCb);
 
 // ---------------------------------------------------------------- config ---
 // KLEROS_JUROR_ADDRESS exists ONLY for testing (simulate another juror).
 const juror = (process.env.KLEROS_JUROR_ADDRESS ?? deriveJuror()).toLowerCase();
-const initLookback = Number(process.env.INIT_LOOKBACK_BLOCKS || INIT_LOOKBACK_BLOCKS);
-
-// --------------------------------------------------------- chain reads -----
-async function getRoundInfo(disputeID, round) {
-  const data = encodeFunctionData({ abi: ROUND_ABI, args: [BigInt(disputeID), BigInt(round)] });
-  const res = await rpcWithRetry("eth_call", [{ to: CORE, data }, "latest"]);
-  return decodeFunctionResult({ abi: ROUND_ABI, data: res });
-}
+const COURT_LABEL = COURT_LABELS[NETWORK];
+const EXPLORER = { arbitrum: "https://arbiscan.io", gnosis: "https://gnosisscan.io" }[NETWORK];
+const initLookback = Number(process.env.INIT_LOOKBACK_BLOCKS || INIT_LOOKBACK_BLOCKS[NETWORK]);
 
 // ------------------------------------------------------------- getLogs -----
 async function fetchDrawLogs(fromBlock, toBlock) {
@@ -96,7 +92,7 @@ async function scanRange(fromBlock, toBlock) {
 // Best-effort: if the binary is missing or slow, we alert anyway.
 async function enrichViaAgentkit(disputeID) {
   try {
-    const { stdout } = await execFile("kleros", ["dispute", "get", String(disputeID), "--chain", "arbitrum-one", "--format", "json"], { timeout: 45_000 });
+    const { stdout } = await execFile("kleros", ["dispute", "get", String(disputeID), "--chain", EVIDENCE_CHAIN, "--format", "json"], { timeout: 45_000 });
     const parsed = JSON.parse(stdout);
     const it = parsed?.items?.[0];
     if (!it) return null;
@@ -118,7 +114,7 @@ async function enrichViaAgentkit(disputeID) {
 
 function renderAlert(groups, isNewMap, opts = {}) {
   const lines = [];
-  lines.push("⚖️ SORTEO EN KLEROS COURT V2 ⚖️");
+  lines.push(`⚖️ SORTEO EN ${COURT_LABEL} ⚖️`);
   lines.push("");
   // NOTE: this text is the hash input for the cron monitor_script gate.
   // It MUST be byte-stable within a single (dispute, round, period) state so
@@ -146,17 +142,19 @@ function renderAlert(groups, isNewMap, opts = {}) {
       // Live majority deliberately omitted from gate text (changes as votes land,
       // would re-wake the agent mid-period without any new actionable state).
     }
-    for (const e of g.events) lines.push(`Draw tx        : https://arbiscan.io/tx/${e.txHash}`);
-    const votesArg = g.voteIDs.join(",");
-    lines.push("");
-    lines.push(`Siguiente paso (decidir el voto ANTES de actuar):`);
-    lines.push(`  kleros-juror status --dispute ${g.disputeID} --round ${g.roundID} --votes ${votesArg}`);
-    if (!g.dispute.ruled && g.dispute.period === 0)
-      lines.push("⏱️ Estamos en EVIDENCE — con corte 34 esto dura ~10 min, MUY corto. Empezá a leer el dossier YA (no esperes a commit). No commitees todavía: el período no lo permite. Dejá el veredicto redactado y listo para el próximo tick.");
-    if (!g.dispute.ruled && g.dispute.period === 1)
-      lines.push("⏳ Estamos en COMMIT: la ventana suele ser CORTA (~45 min). Decidí y commiteá ya.");
-    if (!g.dispute.ruled && g.dispute.period === 2)
-      lines.push("⏳ Estamos en VOTE: corré `kleros-juror status` YA — te dice si hay que revelar y el deadline exacto.");
+    for (const e of g.events) lines.push(`Draw tx        : ${EXPLORER}/tx/${e.txHash}`);
+    if (NETWORK === "arbitrum") {
+      const votesArg = g.voteIDs.join(",");
+      lines.push("");
+      lines.push(`Siguiente paso (decidir el voto ANTES de actuar):`);
+      lines.push(`  kleros-juror status --dispute ${g.disputeID} --round ${g.roundID} --votes ${votesArg}`);
+      if (!g.dispute.ruled && g.dispute.period === 0)
+        lines.push("⏱️ Estamos en EVIDENCE — con corte 34 esto dura ~10 min, MUY corto. Empezá a leer el dossier YA (no esperes a commit). No commitees todavía: el período no lo permite. Dejá el veredicto redactado y listo para el próximo tick.");
+      if (!g.dispute.ruled && g.dispute.period === 1)
+        lines.push("⏳ Estamos en COMMIT: la ventana suele ser CORTA (~45 min). Decidí y commiteá ya.");
+      if (!g.dispute.ruled && g.dispute.period === 2)
+        lines.push("⏳ Estamos en VOTE: corré `kleros-juror status` YA — te dice si hay que revelar y el deadline exacto.");
+    }
     if (g.dispute.period === 4 || g.dispute.ruled)
       lines.push("ℹ️ La disputa ya está ejecutada/cerrada: solo registro informativo.");
     lines.push("");
@@ -184,7 +182,7 @@ export async function main(argv = process.argv.slice(2)) {
 
   // Status mode is read-only: report what we already know, enriched live.
   if (statusOnly) {
-    console.log(`# kleros-draw-monitor · juror ${juror}`);
+    console.log(`# ${COURT_LABEL} · juror ${juror}`);
     console.log(`# bloque escaneado hasta: ${state.lastBlock} | head actual: ${head}`);
     const keys = Object.keys(state.seen);
     console.log(`# sorteos conocidos: ${keys.length}`);
@@ -213,17 +211,11 @@ export async function main(argv = process.argv.slice(2)) {
     g.events.push(e);
   }
 
-  // Enrich + verify vote IDs against getRoundInfo (source of truth).
+  // Enrich + verify vote IDs against the chain records (source of truth).
   const groups = [];
   for (const g of byKey.values()) {
-    const [dispute, roundInfo] = await Promise.all([getDisputeHeader(g.disputeID), getRoundInfo(g.disputeID, g.roundID)]);
-    // Derive our vote IDs from drawnJurors order (authoritative).
-    const derived = [];
-    (roundInfo.drawnJurors || []).forEach((addr, i) => {
-      if (addr.toLowerCase() === juror.toLowerCase()) derived.push(i);
-    });
+    const [dispute, derived] = await Promise.all([getDisputeHeader(g.disputeID), getOurVoteIDs(g.disputeID, g.roundID, juror)]);
     g.voteIDs = derived.length ? derived : [...g.voteSet].sort((a, b) => a - b);
-    g.nbVotes = Number(roundInfo.nbVotes);
     g.dispute = dispute;
     groups.push(g);
   }
@@ -257,14 +249,27 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   // Best-effort enrichment (agentkit) only for what we are about to alert on.
-  for (const g of fresh) {
-    g.enrich = await enrichViaAgentkit(g.disputeID);
+  if (!gateMode && !dispatchMode) {
+    for (const g of fresh) g.enrich = await enrichViaAgentkit(g.disputeID);
+  }
+
+  // KlerosLiquid removes every stake of a juror that misses a vote or can no
+  // longer cover it, and nothing else would tell us that we stopped being drawn.
+  let stakeLost = false;
+  if (NETWORK !== "arbitrum" && !gateMode) {
+    try {
+      const staked = await isStaked(juror);
+      stakeLost = Boolean(state.staked) && !staked;
+      state.staked = staked;
+    } catch { /* transient RPC failure: compare again next tick */ }
   }
 
   // Persist state BEFORE printing (crash-safety: prefer re-alert over losing one).
   for (const g of groups) state.seen[`${g.disputeID}/${g.roundID}`] = g.voteIDs;
   state.lastBlock = head;
   saveState(state);
+
+  if (stakeLost) console.log(`⚠️ ${COURT_LABEL}: NOS QUEDAMOS SIN STAKE en todas las cortes. No nos van a sortear hasta volver a stakear.`);
 
   if (fresh.length === 0) {
     // Silent success: nothing new. (Watchdog convention.)
@@ -348,15 +353,31 @@ export function renderGateView(fresh, { now = Date.now(), workdir = WORKDIR } = 
 export async function runDispatchTick({ draws, cfg = loadConfig(process.env), deps } = {}) {
   const known = draws ?? (await collectKnownDraws());
   if (!known) return [];
-  return reconcile(actionableDraws(known), cfg, deps);
+  const active = actionableDraws(known);
+  await Promise.all(active.map(downloadDossier));
+  return reconcile(active, cfg, deps);
+}
+
+// Download the evidence of a draw that has no dossier yet, without an LLM. If
+// it fails, the agent runs the same script: see helpers/dossier-status.mjs.
+async function downloadDossier({ disputeID, roundID }) {
+  const dir = dossierDir(WORKDIR, disputeID, roundID);
+  if (dossierBuilt(dir) || isPidAlive(readClaim(dir)?.pid)) return;
+  const script = fileURLToPath(new URL("./dossier-builder.mjs", import.meta.url));
+  await execFile(process.execPath, [script, disputeID, String(roundID)], { timeout: 60_000 }).catch(() => {});
 }
 
 // Standalone execution guard — runs when invoked directly via `node monitor.mjs`.
-if (import.meta.url === new URL(process.argv[1], "file://").href) {
-  acquireLock();
+if (import.meta.url === new URL(process.argv[1], "file://").href
+    && !(await fanOut(fileURLToPath(import.meta.url), process.argv.slice(2), NETWORKS))) {
+  // --status only reads: it needs no lock and must answer during a tick.
+  if (!process.argv.includes("--status")) acquireLock();
+  // lib/networks.mjs stops a run that takes too long. Without this the lock
+  // would stay and the next ticks would exit silently until it expires.
+  process.once("SIGTERM", () => { releaseLock(); process.exit(143); });
   const standaloneArgv = process.argv.slice(2);
   const standaloneGate = standaloneArgv.includes("--gate");
-  const standaloneDispatch = standaloneArgv.includes("--dispatch");
+  const standaloneDispatch = standaloneArgv.includes("--dispatch") && !standaloneArgv.includes("--status");
 
   main(standaloneArgv)
     .then(async () => {

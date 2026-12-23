@@ -1,12 +1,31 @@
 # kleros-monitor
 
-A portable CLI for Kleros jurors on Arbitrum One. Monitors for new draws,
+A portable CLI for Kleros jurors on Arbitrum One (Kleros V2) and Gnosis Chain
+(Kleros V1). Monitors for new draws,
 builds evidence dossiers deterministically, and executes committed votes
 without any LLM involvement in the critical voting path.
 
-> **Arbitrum One only.** All contract addresses and chain names are hardcoded
-> for Arbitrum One (chainId 42161). Do not point this tool at any other network
-> without reviewing every default in `config.mjs`.
+## Networks
+
+`NETWORKS` lists the networks to serve (default `arbitrum`). With
+`NETWORKS=arbitrum,gnosis`, the monitor, the vote executor and the appeal review
+serve both: they run one process per network at the same time, so a slow or failing network does not affect the
+other. The same juror key is used on both.
+
+| | `arbitrum` | `gnosis` |
+|---|---|---|
+| Protocol | Kleros V2 | Kleros V1 (KlerosLiquid) |
+| RPC setting | `RPC_URLS` | `GNOSIS_RPC_URLS` (set at least two) |
+| Votes signed by | `kleros-juror` | `helpers/v1-voting.mjs`; needs xDAI for gas |
+| Justification | in the on-chain vote | signed and posted to Kleros's justification service before the reveal |
+| Files | `dossiers/<D>-r<R>/`, `state-<addr>.json` | same names with a `gnosis-` prefix |
+
+Commands about one dispute (`dossier`, `skill generate`) serve a single network,
+the first one in `NETWORKS`. Choose it with `KLEROS_NETWORK`, for example
+`KLEROS_NETWORK=gnosis node dossier-builder.mjs 1117 0`.
+
+On Gnosis the choice is voted only when the ballot is a plain single-select list;
+any other ballot is reported to the operator. Staking is not automated.
 
 ---
 
@@ -88,14 +107,19 @@ still has pending work, and never more than one per draw while a run is alive.
 Each agent receives a prompt bound to its own draw, so two simultaneous
 disputes never share a context window.
 
+Before that, the tick itself downloads the dossier of any draw that has none, with
+`dossier-builder.mjs` and no LLM. The agent starts as soon as there is evidence,
+even during the evidence period. While nobody submitted any, every tick looks
+again; when commit starts, the agent goes on with whatever there is.
+
 ### Pending work
 
 The predicate lives in `helpers/dossier-status.mjs` and is shared with the
 `--gate` view:
 
-- **Phase A** pending — dispute un-ruled and dossier not built
-  (`manifest.json` missing or `chunkCount === 0`).
-- **Phase B** pending — period is commit (1) and `decision.json`
+- **Phase A** pending — the download failed, so the agent runs the same script:
+  `manifest.json` is missing, or `chunkCount === 0` after the evidence period.
+- **Phase B** pending — period is evidence (0) or commit (1) and `decision.json`
   does not exist.
 - Ruled disputes never have pending work.
 
@@ -139,7 +163,7 @@ The spawn is `AGENT_BIN AGENT_ARGS... "<prompt>" --usage-file <dir>/agent-usage.
 |----------|---------|---------|
 | `AGENT_BIN` | `hermes` | Agent CLI binary |
 | `AGENT_ARGS` | `-z` | Arguments placed before the prompt (comma/space separated) |
-| `MAX_PARALLEL_AGENTS` | `2` | Live agents allowed across all draws |
+| `MAX_PARALLEL_AGENTS` | `2` | Live agents allowed on each network |
 | `AGENT_SPAWN_COOLDOWN_S` | `300` | Minimum seconds between spawns for the same draw |
 | `AGENT_TIMEOUT_S` | `300` | Kill a still-running agent after this many seconds |
 | `AGENT_KILL_GRACE_S` | `60` | Seconds between SIGTERM and SIGKILL for a stuck agent |
@@ -249,7 +273,7 @@ separately. Without them, monitor and dossier commands will fail.
 - Install: follow the installation guide at https://github.com/kleros/agentkit
 - Used by: `dossier-builder.mjs` (`kleros evidence list`) and `monitor.mjs`
   (`kleros dispute get`) for best-effort enrichment of dispute data.
-- Arbitrum One only: all `--chain` flags are hardcoded to `arbitrum-one`.
+- On Gnosis it also provides the MetaEvidence and the court policy.
 
 ---
 
@@ -261,6 +285,9 @@ yarn test
 
 Runs all Vitest tests (config, state, harness, skill, dispatcher, integration).
 No network access required.
+
+`GNOSIS_FORK_TEST=1 yarn test` also votes on the real KlerosLiquid contract in a
+local fork. It needs `anvil` and network access.
 
 ---
 

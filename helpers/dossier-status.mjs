@@ -5,17 +5,22 @@
 // (lib/dispatcher.mjs) must agree on when a draw still needs an LLM agent.
 // Keep the predicate here so the two never drift apart.
 //
-// Phase A (download) is pending while the dispute is un-ruled and the
-// dossier is not built yet (no manifest.json, or chunkCount === 0).
-// Phase B (analysis) is pending while the dispute sits in commit (1)
-// and decision.json does not exist yet.
+// The dispatch tick downloads the dossier with a script before asking.
+// Phase A: no dossier, so the agent runs that script itself. Not during the
+// evidence period (0) when the manifest says nobody submitted anything yet.
+// Phase B (analysis): evidence or commit period (0, 1) without decision.json.
 // Ruled disputes never have pending work.
 
 import { existsSync, readFileSync } from "node:fs";
+import { NETWORK } from "../config.mjs";
+
+// Dispute IDs repeat across networks. Arbitrum keeps its original unprefixed
+// names; every other network is prefixed.
+export const NETWORK_PREFIX = NETWORK === "arbitrum" ? "" : `${NETWORK}-`;
 
 /** Directory holding every artifact for one (dispute, round) draw. */
 export function dossierDir(workdir, disputeID, roundID) {
-  return `${workdir}/dossiers/${disputeID}-r${roundID}`;
+  return `${workdir}/dossiers/${NETWORK_PREFIX}${disputeID}-r${roundID}`;
 }
 
 /** True when manifest.json exists and reports at least one chunk. */
@@ -43,12 +48,13 @@ export function hasDecision(dir) {
  * @returns {{ phaseA: boolean, phaseB: boolean, pending: boolean, phaseHint: "A"|"B"|null }}
  */
 export function pendingWork(dispute, dir) {
-  if (!dispute || dispute.ruled) return { phaseA: false, phaseB: false, pending: false, phaseHint: null };
-  const period = dispute.period;
-  const phaseA = !dossierBuilt(dir);
-  // Period 1 (commit): agent must write decision.json (Fase B).
+  const { period, ruled } = dispute ?? { ruled: true };
+  const built = dossierBuilt(dir);
+  const awaitingEvidence = !built && period === 0 && existsSync(`${dir}/manifest.json`);
+  if (ruled || awaitingEvidence) return { phaseA: false, phaseB: false, pending: false, phaseHint: null };
+  const phaseA = !built;
   // Period 2 (vote): Phase C is fully deterministic — agent does NOT act here.
-  const phaseB = period === 1 && !hasDecision(dir);
+  const phaseB = (period === 0 || period === 1) && !hasDecision(dir);
   const pending = phaseA || phaseB;
   return { phaseA, phaseB, pending, phaseHint: phaseA ? "A" : phaseB ? "B" : null };
 }

@@ -46,22 +46,29 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-import { WORKDIR } from "./config.mjs";
-import { PERIOD_NAMES } from "./constants.mjs";
+import { fileURLToPath } from "node:url";
+import { WORKDIR, NETWORK, NETWORKS } from "./config.mjs";
+import { PERIOD_NAMES, COURT_LABELS } from "./constants.mjs";
 import { loadState } from "./helpers/state.mjs";
 import { getDisputeHeader } from "./helpers/dispute.mjs";
-import { getCurrentRuling } from "./helpers/ruling.mjs";
-import { getFundedChoices, opposingFunding } from "./helpers/funding.mjs";
-import { getAllVotesWithJustifications } from "./helpers/votes.mjs";
+import * as v2Ruling from "./helpers/ruling.mjs";
+import * as funding from "./helpers/funding.mjs";
+import * as v2Votes from "./helpers/votes.mjs";
+import * as v1 from "./helpers/v1-appeal.mjs";
 import { deriveJuror } from "./address.mjs";
+import { dossierDir as dossierPath } from "./helpers/dossier-status.mjs";
+import { fanOut } from "./lib/networks.mjs";
+
+const { getCurrentRuling, getFundedChoices, getAllVotesWithJustifications } = NETWORK === "arbitrum"
+  ? { ...v2Ruling, ...funding, ...v2Votes }
+  : v1;
+const { opposingFunding } = funding;
 
 // KLEROS_JUROR_ADDRESS exists ONLY for testing (simulate another juror) —
 // same convention as monitor.mjs.
 const OUR_JUROR = (process.env.KLEROS_JUROR_ADDRESS ?? deriveJuror()).toLowerCase();
 
-function dossierDir(disputeID, roundID) {
-  return `${WORKDIR}/dossiers/${disputeID}-r${roundID}`;
-}
+const dossierDir = (disputeID, roundID) => dossierPath(WORKDIR, disputeID, roundID);
 function markerPath(disputeID, roundID) {
   return `${dossierDir(disputeID, roundID)}/appeal-review.json`;
 }
@@ -173,15 +180,21 @@ async function classify(draw) {
   } catch (e) {
     fundingError = `getFundedChoices failed: ${e.message || e}`;
   }
+  // Retrying cannot help here: ask for one review instead, by hand.
+  const fundingUnknown = funded === null;
+  if (fundingUnknown) {
+    funded = [];
+    fundingError = "el contrato que creó la disputa no permite consultarlo: revisalo a mano";
+  }
   const opposing = opposingFunding(funded, ruling.ruling);
   const fundingAlert = opposing.length > 0;
   const divergent = needsReview(decision.choice, ruling);
   // Cannot tell whether someone funded another choice AND nothing else already
   // calls for a review: do not pretend it is clean. Alert + retry, no marker.
-  if (fundingError && !divergent) {
+  if (fundingError && !divergent && !fundingUnknown) {
     return { disputeID, roundID, dispute, decision, ruling, error: fundingError };
   }
-  const reviewNeeded = divergent || fundingAlert;
+  const reviewNeeded = divergent || fundingAlert || fundingUnknown;
 
   // Fetch every OTHER juror's full public justification so the agent that
   // writes appeal-review.json is never reasoning from our own verdict.md
@@ -272,7 +285,7 @@ function writeSkippedMarker(disputeID, roundID, reason) {
 
 function renderWorkerAlert(pending) {
   const lines = [];
-  lines.push("🔎 REVISIÓN POST-RULING (posible apelación) — Kleros Court V2 🔎");
+  lines.push("🔎 REVISIÓN POST-RULING (posible apelación) — " + COURT_LABELS[NETWORK] + " 🔎");
   lines.push("");
   for (const p of pending.sort((a, b) => Number(a.disputeID) - Number(b.disputeID))) {
     lines.push(`━━━ Disputa ${p.disputeID} · Ronda ${p.roundID} ━━━`);
@@ -413,7 +426,8 @@ export async function main(argv = process.argv.slice(2)) {
 
 // Standalone execution guard.
 if (import.meta.url === new URL(process.argv[1], "file://").href) {
-  main(process.argv.slice(2)).catch((e) => {
+  const args = process.argv.slice(2);
+  fanOut(fileURLToPath(import.meta.url), args, NETWORKS).then((done) => done || main(args)).catch((e) => {
     console.error(`[phase-d-appeal-review] ERROR: ${e.message || e}`);
     process.exitCode = 1;
   });
